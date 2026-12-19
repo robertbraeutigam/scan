@@ -2706,6 +2706,76 @@ A wired backbone with a WiFi overlay is standard practice: wired for fixed devic
 mobile and redundancy. WiFi must not be the sole path for safety-critical control loops - see
 Deterministic Delivery below.
 
+#### Marine Installations: Avoid WiFi
+
+On a boat, the SCAN network SHOULD NOT run over WiFi. Every fixed device (engines, autopilot,
+steering, instruments, plotters, lights, pumps, tank and battery monitoring, cameras) SHOULD be
+connected by wire, using the Ethernet and 10BASE-T1S options described above. WiFi on board is
+acceptable only for portable, non-essential clients such as a tablet or phone used as an extra
+display, and nothing on the boat should stop working when WiFi does. This is stricter than the
+general "wired backbone with a WiFi overlay" advice, because the radio environment of a boat,
+and of a marina in particular, is unusually hostile to WiFi:
+
+* **Metal structure and bulkheads.** Measurements on board ships at WiFi frequencies found
+roughly 20 dB of attenuation through each bulkhead or watertight door, and a channel that does
+not follow the usual statistical fading models [1]. Later work cites 5-30 dB of loss for a
+single closed watertight door [2]. Metal hulls, engine rooms, and lockers turn a boat into a set
+of loosely coupled RF compartments, so coverage changes when a hatch or door is closed.
+Marine equipment vendors document the same effect: Raymarine's router manual warns that
+"bulkheads, decks and other heavy structure can degrade and even block the Wi-Fi signal" [3].
+* **Reflections off the water, which move with the tide and the waves.** The sea surface is a
+strong reflector, so an over-water link is the sum of a direct and a reflected ray, and their
+phase difference depends on the antenna heights above the water. A 2024 measurement study of a
+2.4 GHz WiFi link over an intertidal zone showed that received signal strength rises and falls
+with the tide in the way the two-ray model predicts [4]. Wave-driven antenna motion and
+evaporation ducting add further, weather-dependent variation [5]. A boat-to-shore or
+boat-to-boat link that works at one tide or sea state can fade at another.
+* **Congestion in marinas and anchorages.** Marinas pack dozens or hundreds of boats, each
+often with its own router, booster, and AIS or instrument WiFi bridge, into a small area, nearly
+all on the three non-overlapping 2.4 GHz channels. Marine vendors list channel congestion as a
+standard cause of failure [3][6], and field reports describe a single marina hotspot with more
+than 100 clients on 2.4 GHz, so crowded that the list of visible networks would not stay on
+screen, and performance getting worse as the season filled the docks [7].
+* **Interference from on-board equipment.** The same vendor documentation lists Bluetooth,
+microwave ovens, fluorescent lighting, motion sensors, and the electromagnetic fields of other
+electronic equipment and its cabling as sources of WiFi interference [3]. On a boat all of these
+share a few meters with the network.
+
+SCAN's Resolution Principle and reconnect rules mean a lossy link degrades data rather than
+corrupting it, but a control network that loses resolution whenever the tide turns or the marina
+fills up is not an acceptable baseline. The marine industry's own direction is the same: NMEA
+OneNet, the successor to NMEA 2000 for high-bandwidth data, is built on wired IEEE 802.3 Ethernet
+and IPv6 with RJ-45 and M12 X-coded connectors [8].
+
+Off-boat connectivity is a separate concern. A gateway (see Gateway-based Configuration) may use marina
+WiFi, cellular, or satellite as its uplink for remote monitoring. That link is expected to be
+intermittent, and the on-board network must keep working without it.
+
+References:
+
+1. D. R. J. Estes, T. B. Welch, A. A. Sarkady, H. Whitesel, "Shipboard radio frequency
+   propagation measurements for wireless networks," *IEEE MILCOM 2001*, pp. 247-251.
+   <https://experts.boisestate.edu/en/publications/shipboard-radio-frequency-propagation-measurements-for-wireless-n/>
+2. X. H. Mao, Y. H. Lee, "UHF Propagation Along a Cargo Hold on Board a Merchant Ship," *IEEE
+   Transactions on Wireless Communications*, vol. 12, no. 1, pp. 22-30, Jan. 2013 (survey of
+   earlier shipboard measurements in Section I).
+   <https://personal.ntu.edu.sg/eyhlee/Prof%20Lee/2013IEEETWCJan.pdf>
+3. Raymarine, *YachtSense Link Marine Router Installation and Operation Instructions*, document
+   81397, "Wi-Fi troubleshooting."
+   <https://docs.raymarine.com/81397/en-US/latest/Wi-FiTroubleshooting-FAA082F0.html>
+4. C. Huidobro, M. Gutiérrez Gaitán, C. Oberli, J. Celades, M. Rodríguez, P. M. d'Orey,
+   L. Almeida, "Modeling Tidal Fading with the Two-Ray Model for Short-Range WiFi Overwater
+   Communication," CISTER-TR-241202, 2024.
+   <https://cister.isep.ipp.pt/docs/modeling_tidal_fading_with_the_two_ray_model_for_short_range_wifi_overwater_communication/1923/view.pdf>
+5. F. S. Alqurashi, A. Trichili, N. Saeed, B. S. Ooi, M.-S. Alouini, "Maritime Communications:
+   A Survey on Enabling Technologies, Opportunities, and Challenges," arXiv:2204.12824, 2022.
+   <https://arxiv.org/abs/2204.12824>
+6. Digital Yacht, "Wi-Fi Congestion," 2015. <https://digitalyacht.net/wi-fi-congestion/>
+7. B. Ellison, "Marina WiFi can be weird, report from New Bern," *Panbo*, April 2018.
+   <https://panbo.com/marina-wifi-can-be-weird-report-from-new-bern/>
+8. B. Ellison, "NMEA Releases OneNet Ethernet Standard," *Panbo*, December 2020.
+   <https://panbo.com/nmea-releases-onenet-ethernet-standard/>
+
 #### Mixed and Redundant Topologies
 
 A single network may span wired Ethernet, WiFi, 10BASE-T1S, and internet-connected gateways.
