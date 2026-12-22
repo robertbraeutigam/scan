@@ -57,7 +57,7 @@ local networks, connections over gateways, etc.
 The Logical Layer is responsible for providing a secure, flat, multiplexing and mixing capable layer
 for communications between devices. Devices are identified, addressed based on static cryptographic keys instead
 of hardware addresses and communicate point to point using a packet-based protocol that supports easy
-multiplexing as well as unlimited length streaming messages.
+multiplexing as well as messages of practically any size.
 
 The Modalities Layer adds minimal quasi-request-response based interface that enables connecting modalities to act as one consistent unit,
 enabling an error-resistant, eventually consistent network of devices.
@@ -450,7 +450,7 @@ The main purpose and design goals of this layer are the following:
 * Logical **routing** capabilities, provide a virtual flat topology.
 * Enable **multiplexing**, so that multiple logical connections can be established through one physical connection (if exists).
 * Enable **message mixing**. Enable a device to interject messages even if another message is currently
-  being sent or even streamed indefinitely.
+  being sent, no matter how large it is.
 * Enable **message fragmenting** so each fragment can be validated on its own and
   potentially partially processed, without assembling the whole message in memory.
 * Enable the **detection of offline** status of devices.
@@ -659,7 +659,7 @@ out of sync, messages were omitted or repeated, or parsing failed, the connectio
 Chunks are a mechanism to split messages that are too large to fit into one frame into multiple
 chunks. Each chunk of the same message must have the same message Id.
 A sender may also choose to chunk messages for other reasons, for example
-to get video frames that are already available quicker to the receiver to reduce lag.
+to send the parts of a large value that are already available without waiting for the rest.
 
 The Message Id identifies this message and all chunks it consists of. Message Ids should
 be re-used to be able to keep the Id low and in one byte. All values for which
@@ -911,7 +911,7 @@ Examples include:
 
 Modalities may have an input and an output, where both could be any types from simple scalars to complex values. The input and output types
 do not have to be the same, the modality may have more or even less state to report than can be set externally.
-The input changes the state represented by the modality, while the output streams the visible parts of the states as they change. The modality
+The input changes the state represented by the modality, while the output reports the visible parts of the states as they change. The modality
 may have hidden state that is not visible nor changable.
 
 A network of devices is created by "connecting" modalities together. A connection involves directing the output of one modality to the
@@ -936,14 +936,17 @@ A device is **authoritative** for the outputs of its own modalities: whatever it
 It must therefore keep one consistent snapshot of each of its modalities' current output state accessible in some form — the raw
 value in memory, a derived form (a sensor reading, a computed state), a reference to stored content, whichever the implementation
 chooses — so that it can emit a complete `State` frame for that modality whenever a subscriber needs one. The encoded size of a
-modality's output is bounded statically by its type (up to any trailing `Stream`, whose items are produced live from underlying
-state as they are emitted), so the resource budget per modality is bounded.
+modality's output is bounded statically by its type, so the resource budget per modality is bounded.
 
 Inputs arriving from remote peers, in contrast, may be **stream-processed**: a device may consume the bytes of an incoming `State`
 as they arrive, apply them to its local state piece by piece, and discard the input bytes as they pass — without ever holding the
-full input. This lets modalities accept inputs arbitrarily larger than the device's available memory — firmware blobs, backups,
-video streams — provided the device's input processing is incremental. See *Incremental Consumption* in `TYPES.md` for the
+full input. This lets modalities accept inputs arbitrarily larger than the device's available memory — firmware blobs, backups —
+provided the device's input processing is incremental. See *Incremental Consumption* in `TYPES.md` for the
 memory-bound property that makes this possible.
+
+A large output may be produced piece by piece as well. An array is preceded by its length, however, so the sender must know the length
+before it starts to send. If it is not known in advance, for example for a backup, the device has to determine it first, by going
+through the data twice, or by using a format whose size can be calculated.
 
 Beyond this, the only per-instance state the protocol itself requires is the small Lamport metadata used to order writes (see
 *Last-Writer-Wins Ordering* below).
@@ -965,9 +968,22 @@ no `Busy` or `Ready` message is ever exchanged — the sender sends, the receive
 traffic crosses the wire. This is what lets SCAN avoid per-chunk acknowledgements entirely, which would otherwise impose a
 fixed tax on every subscription whether it contended or not.
 
-**Endless-stream modalities.** A modality whose `inputType` contains an unbounded `Stream` holds the receiver's attention for
-as long as the stream continues. Contending writers on such an input remain in `Busy` until the active writer finishes, which
-for a truly endless stream is never.
+**Feeds.** Some modalities produce an endless sequence of separate items, such as log entries. There is no special mechanism for this:
+the state of such a modality is its latest item, and each new item is sent as an ordinary `State`. Whether a receiver replaces the
+previous item or appends the new one to a list is its own decision. The same is true for any other state; for example, a chart
+also collects temperatures. The following applies:
+
+* Each item must make sense on its own, because items may get lost. A picture does; a part of a video that depends on earlier
+  parts does not. Continuous video and audio of the latter kind therefore can not be sent through SCAN. A modality may
+  describe where to get them instead.
+* Older items may still be useful, unlike an outdated temperature. A device may therefore keep a limited number of them, and
+  send them before the latest one, instead of dropping them. This applies when a subscription begins, as well as when items are produced faster than
+  they can be sent. The items must be sent in their original order, each with its original `counter` and `writer`. A receiver
+  that already knows some of them, for example after a reconnect, then ignores these automatically.
+* If the device is the only writer, a gap between two `counter` values means that items were lost.
+* An instance only accepts items that are newer than the last one, no matter who wrote them. A device that collects items from several
+  sources, such as a log collector, should therefore have a separate instance for each source.
+* If many small items are produced quickly, such as audio samples, several of them should be combined into one item.
 
 While connecting modalities is semantically symmetric, as data is moving back and forth the same way between devices, with exactly same rules, the
 connection itself is not symmetric. One device, the *Initiator*, connects to the other device, the *Responder*. The Initiator will make requests
@@ -981,10 +997,15 @@ by a value of the modality's `keyType`. A device hosts one or more instances of 
 modality it declares; an instance lives on exactly one device and is the smallest
 unit that state is attached to.
 
-Two instances may be *wired* together if their types are complementarily compatible:
+Two instances may be *wired* together if their types match in both directions:
 
-* `A.outputType` equals `B.inputType`, and
-* `B.outputType` equals `A.inputType`.
+* `A.outputType` is assignable to `B.inputType`, and
+* `B.outputType` is assignable to `A.inputType`.
+
+"Assignable" is defined in `TYPES.md` §*Assignability*: both are the same type, including parameters such as the unit
+of a `Measurement`, and the receiver admits every value the sender can produce. Two symmetric modalities must therefore admit the
+same values. Types that are not assignable need a transformation. The administrative application checks this
+when the devices are wired; the devices themselves never compare types.
 
 A symmetric modality (`inputType == outputType`) is the degenerate case. Asymmetric
 pairs are equally valid: one side's types may be `(X, Y)` while the other's are
@@ -1042,7 +1063,13 @@ the Lamport metadata. These metadata-only frames are what allow write-only sides
 of a modality -- a pure sensor's input, a firmware receiver's output -- to
 participate in the group's convergence.
 
-They matter most for restart recovery. A subscriber that still holds the Lamport pair from a write made before a device crash can
+An instance that never produces a new value on its own should not use `Nothing` for that reason. A display that only
+shows the state of a light still shares this state, exactly like the light itself. It therefore has the same input and
+output type, and can give the value back when the light restarts. `Nothing` is for cases where a value in that direction
+has no meaning, such as writing a temperature to a temperature sensor. Connecting such a sensor to a read/write display
+takes a transformation of the display's output to `Nothing`, which an administrative application can suggest.
+
+Frames without a value matter most for restart recovery. A subscriber that still holds the Lamport pair from a write made before a device crash can
 echo that pair back to the restarted device through a metadata-only `State`, even when the device's input type is `Nothing`. The
 restarted device's `seenCounter` catches up, its next write carries a strictly higher counter, and any lingering phantom writes
 are ordered behind the recovered state everywhere.
@@ -1061,18 +1088,20 @@ external source of truth exists to contradict it.
 ### Initiator Messages
 
 ```
-InitiatorMessage(keyType: Type, valueType: Type) =
-     Subscribe   { modality:        IndexedModalityReference(keyType),
-                   minimumSendWait: Duration,
+InitiatorMessage(valueType: Type) =
+     Subscribe   { subscription:    VariableLengthInteger(8),                 // Chosen by the Initiator
+                   modality:        String(MaxInclusive(128)),                // The id of the modality on the Responder
+                   instanceKey:     Array(Byte, size = MaxInclusive(128)),    // Encoded value of the modality's keyType
+                   minimumSendWait: Option(Duration),
                    priority:        Option(Priority),
                    livenessTimeout: Option(Duration) }
-   | Unsubscribe { modality:        IndexedModalityReference(keyType) }
-   | State       { modality:        IndexedModalityReference(keyType),
+   | Unsubscribe { subscription:    VariableLengthInteger(8) }
+   | State       { subscription:    VariableLengthInteger(8),
                    counter:         VariableLengthInteger(8),
                    writer:          Option(PeerAddress),
                    value:           valueType }
-   | Busy        { modality:        IndexedModalityReference(keyType) }
-   | Ready       { modality:        IndexedModalityReference(keyType) }
+   | Busy        { subscription:    VariableLengthInteger(8) }
+   | Ready       { subscription:    VariableLengthInteger(8) }
 ```
 
 Like `FrameContent` this is a single flat union; the sections below describe one constructor each.
@@ -1082,10 +1111,27 @@ built with one of these constructors is a member of both unions.
 
 #### Subscribe
 
-Request the Responder to send state values indefinitely for the specified modality.
+Connect to one modality instance of the Responder, and request it to send state values indefinitely.
+
+The `subscription` is a number the Initiator chooses to refer to this modality instance. All other messages, in both
+directions, contain only this number, so the modality id and the instance key are sent only once. The following rules apply:
+
+* The Initiator must subscribe before it sends any other message with that number. This is also true if it only wants to
+  write to the modality.
+* A number is valid only within its logical connection. The Initiator should use low numbers, so that they fit into one byte, but
+  must not use a number again for a different subscription, even after unsubscribing. Otherwise a late message could
+  be taken for one of the new subscription.
+* A message with the number of a subscription that is not active must be ignored. This is not an error, because such a message
+  may have already been on its way when the subscription ended.
+
+If the Responder does not have the given modality, or the Initiator has no right to use it, the Responder must ignore the
+subscription and must log this once (see `scan.logs`). It must not close the connection, because other subscriptions may be using it. The
+Initiator is not notified, since there is nothing it could do about it. Correcting the wiring or the rights
+is up to the user.
 
 Minimum send wait specifies how much time the Responder should wait between sending data. Zero
-means as fast as possible, without any waiting. The Responder must honor this wait
+means as fast as possible, without any waiting. `None` means that the Responder must not send any state values, for
+example because the Initiator only wants to restore a backup, but not receive one. The Responder must honor this wait
 in every case, even if the data is generated by manual input. It must never send data more
 frequently than specified. It may however send data less frequently. If the data is produced more
 often than specified proactively, the Responder must make sure the most current data is submitted
@@ -1112,19 +1158,21 @@ an autopilot subscribing to a rudder angle sensor sets this to 500 ms for prompt
 detection, while a dashboard displaying the same sensor leaves it unset and rides the
 3 s default.
 
-The Initiator may repeat this message if the waiting period, priority, or liveness
-timeout changes for some reason.
+The Initiator may repeat this message with the same `subscription`, `modality` and `instanceKey` if the waiting
+period, priority, or liveness timeout changes for some reason.
 
-A Responder has at most one `State` in flight per subscribed modality instance at a
+A Responder has at most one `State` in flight per subscription at a
 time, per the *Message atomicity* rule in the Modalities Layer overview. Values that
 change while a `State` is being transmitted are coalesced into the authoritative
-output copy and transmitted after the current message completes.
+output copy and transmitted after the current message completes. Items of a feed may
+be kept instead, see *Feeds*.
 
 #### Unsubscribe
 
 Request the Responder to stop sending state values.
 
-The Responder must immediately stop sending state updates, and interrupt any outstanding streams.
+The Responder must immediately stop sending state updates, and interrupt any `State` it is currently sending. The subscription
+ends, so the Initiator can no longer write to it either.
 
 The Initiator may send this message, if it does not use the state updates anymore (for example the data is not on screen).
 
@@ -1132,7 +1180,7 @@ The Initiator may send this message, if it does not use the state updates anymor
 
 Signal a change of the visible state of a modality.
 
-The `modality` must reference the target modality on the Responder device.
+The `subscription` identifies the target modality instance on the Responder device.
 
 The exact type of the `value` should be the `inputType` of the target modality.
 
@@ -1154,27 +1202,28 @@ discussion.
 ### Responder Messages
 
 ```
-ResponderMessage(keyType: Type, valueType: Type) =
-     State { modality:        IndexedModalityReference(keyType),
+ResponderMessage(valueType: Type) =
+     State { subscription:    VariableLengthInteger(8),
              counter:         VariableLengthInteger(8),
              writer:          Option(PeerAddress),
              value:           valueType }
-   | Busy  { modality:        IndexedModalityReference(keyType) }
-   | Ready { modality:        IndexedModalityReference(keyType) }
+   | Busy  { subscription:    VariableLengthInteger(8) }
+   | Ready { subscription:    VariableLengthInteger(8) }
 ```
 
 #### State
 
-Send state values to a subscribed Initiator. This is the same `State` message the Initiator sends, but references the local
-modality not the target modality.
+Send state values to a subscribed Initiator. This is the same `State` message the Initiator sends, with the number
+the Initiator has chosen for the subscription.
 
 Note, that because of the Resolution Principle the Device must immediately
-send the newest data value upon receiving a Subscribe. Since full values are not
+send the newest data value upon receiving a Subscribe, unless its `minimumSendWait` is `None`. Since full values are not
 required to be held in memory, this typically means producing the value on demand
 -- taking a fresh measurement, reading configuration from persistent storage,
-re-opening a streaming source, etc. -- so long as the value reflects the most
+re-opening a file, etc. -- so long as the value reflects the most
 current state in the given semantics. A device is free to cache a value that is
-small and cheap to keep, but is never required to.
+small and cheap to keep, but is never required to. If the device has kept older items of
+a feed, it may send those first (see *Feeds* in the Modalities Layer overview).
 
 Note also, that this semantic may include a month-end meter value for example. "Historical"
 values are allowed as long as its defined that way.
@@ -1202,15 +1251,14 @@ Reject an incoming `State` because the receiver is already processing another `S
 for the same modality instance (or, for `scan.vmods` cluster members, for any member
 of the same cluster).
 
-A peer that receives `Busy` for a modality must:
+A peer that receives `Busy` for a subscription must:
 
 * immediately stop transmitting further chunks of any in-flight `State` for that
-  modality on this connection (the receiver has already discarded the partial bytes),
+  subscription (the receiver has already discarded the partial bytes),
 * discard its record of the rejected send — its Message Id becomes reusable,
 * keep its authoritative output copy for the modality (already required by the
   Modalities Layer rules), and
-* not send another `State` for that modality on this connection until it receives a
-  matching `Ready`.
+* not send another `State` for that subscription until it receives a matching `Ready`.
 
 Any local state changes that occur while waiting are coalesced into the held copy;
 only the value the sender holds at the moment `Ready` arrives is transmitted.
@@ -1220,11 +1268,11 @@ only the value the sender holds at the moment `Ready` arrives is transmitted.
 
 #### Ready
 
-Invite a previously-rejected sender to resume `State` transmission for a modality.
+Invite a previously-rejected sender to resume `State` transmission for a subscription.
 
 `Ready` is sent exactly once per preceding `Busy` on a given connection, by the peer
 that sent the `Busy`, once processing of the blocking `State` has completed and the
-receiver is again willing to accept a `State` for the referenced modality. On receipt,
+receiver is again willing to accept a `State` for that modality instance. On receipt,
 the target peer sends its current authoritative value for the modality as a new `State`.
 
 If the connection drops between `Busy` and `Ready`, no replay is required. On
@@ -1236,6 +1284,27 @@ re-emerges.
 
 This layer defines what modalities devices must implement. It also defines some optional modalities
 and some common data types that devices should use whenever appropriate.
+
+### Size Limits
+
+Many definitions in this layer contain an `Array` or a `String` without a `size`, or with only a minimum, such as
+`Array(InterfaceConfig, size = MinInclusive(1))`. This does not mean that they are unbounded. It means that each device
+chooses the maximum itself:
+
+* The device must state a maximum for every such place in the types it publishes in `scan.modalities`, for example
+  `Array(Wire, size = MaxInclusive(20))`. Different places may have different maximums. If this specification gives a
+  minimum, the device must keep it.
+* A device must be able to process every value its published input types admit.
+* An administrative application must read these types before it writes to a device, and must stay within the limits.
+
+This specification deliberately recommends no maximums. Any number given here would become part of the protocol and
+could never be changed again, whereas a device can raise its own limits with a firmware update.
+
+The encoding of an array of variable length does not depend on its maximum. A receiver can therefore decode such a
+value, including the `scan.modalities` listing itself, before it knows the limits of the sender.
+
+An administrative application is expected to respect the limits, but a faulty or compromised one may not. As with any
+other malformed message, a device must survive a value that exceeds them.
 
 ### Administrative Modalities
 
@@ -1610,6 +1679,8 @@ DeviceHealth {
 
    nonVolatileMemory: HardSoftLimited(Information),
    volatileMemory: HardSoftLimited(Information),
+   connectionMemory: Information,            // Volatile memory needed for one logical connection
+   wireMemory: Information,                  // Volatile memory needed for one wire, without its connection
    cpuUsage: HardSoftLimited(Percent),
 
    networkConnections: HardSoftLimited(Long),
@@ -1653,7 +1724,11 @@ The non-volatile memory information can be used to check how much information th
 such as network settings, virtual modalities, roles, keys, etc. If those modalities start to fail, one reason might be that non-volatile memory
 is not available.
 
-Depending on the device and its use, volatile memory and CPU limits may be defined.
+For both kinds of memory, `hardMax` must always be the amount the device can really use, because administrative applications
+rely on it to decide whether a new configuration fits (see §Wiring). `connectionMemory` and `wireMemory` are the most that one
+additional logical connection and one additional wire can take. They are fixed by the firmware and do not change while the device is running.
+
+Depending on the device and its use, CPU limits may be defined.
 
 Network errors are either protocol-level or network-level errors that usually lead to connection termination. Ideally there should be no errors
 of this kind at all. Network latency is the average time packets are acknowledges by TCP/IP.
@@ -1664,14 +1739,14 @@ of incoming messages that were handled with at least one error logged. While `co
 
 #### Logs
 
-Stream the logs from the device.
+The latest log entry of the device. This is a feed, see *Feeds* in the Modalities Layer.
 
 ```
 Modality(
    id          = "scan.logs",
    priority    = Management,
    keyType     = Severity,
-   outputType  = Logs,
+   outputType  = Log,
    inputType   = Unit
 )
 
@@ -1682,8 +1757,6 @@ Severity = Fatal   // Entry indicates a device-wide error condition
          | Info    // No errors, but user may want to know this
          | Debug   // Messages helpful for tracking problems
 
-Logs = Stream(Log)
-
 Log {
    severity:      Severity,
    message:       LocalizedText
@@ -1692,6 +1765,11 @@ Log {
 
 This modality is keyed by severity. Each modality instance returns log entries at least the severity given in the key,
 so "Error" would return "Fatal" and "Error", while "Debug" would return every log entry.
+
+A device should keep its most recent entries and send them when a subscription begins. Otherwise a user would not see what went wrong
+before the administrative interface connected.
+
+Sending a log entry must not itself create a log entry, because that would never end.
 
 A `Fatal` severity should be used if the log entry indicates a problem not just related to a single operation or function,
 but is some global error in the device that would likely prevent one or more functions to permanently fail.
@@ -1751,8 +1829,12 @@ key rotation, but it must use different initial vectors for all encryption opera
 // TODO
 
 This modality has the consistent snapshot state of the device as state.
-It is expected that this will modality will be used from an administrative interface that will want to receive only
-one copy of the state (using infinite maximum wait) or will want to set the state only once.
+It is expected that this modality will be used from an administrative interface that will want to receive only
+one copy of the state (by unsubscribing after the first one) or will want to set the state only once (by subscribing
+with a `minimumSendWait` of `None`).
+
+As for any array, the size of the content must be known before it is sent. The vendor should therefore choose a format whose size
+can be determined without holding all of the content in memory.
 
 The state should include all administrative settings as well as any application level data saved on the device. Ideally
 it should be a dump of the non-volatile store on the device (or equivalent).
@@ -1889,33 +1971,36 @@ specification neither mandates nor forbids automatic recovery.
 
 #### State Messages
 
-Listen in into all the state messages this device is sending and receiving. Intended to be
-able to debug which remote states the device is receiving and what it reacts in turn.
+Listen in into the state messages this device is sending and receiving. Intended to be
+able to debug which remote states the device is receiving and what it reacts in turn. This is a feed, see *Feeds* in the
+Modalities Layer.
 
 ```
 Modality(
    id          = "scan.messages",
    priority    = Management,
    keyType     = Unit,
-   outputType  = Messages,
+   outputType  = MessageEvent,
    inputType   = Unit
 )
 
-Messages = Stream(MessageEvent)
-
-MessageEvent = Sent     { localModality:  LocalModalityReference(Array(Byte)),
-                          remoteModality: RemoteModalityReference(Array(Byte)),
+MessageEvent = Sent     { localModality:  LocalModalityReference,
+                          remoteModality: RemoteModalityReference,
                           counter:        VariableLengthInteger(8),
                           writer:         Option(PeerAddress) }
-             | Received { localModality:  LocalModalityReference(Array(Byte)),
+             | Received { localModality:  LocalModalityReference,
                           remotePeer:     PeerAddress,
                           counter:        VariableLengthInteger(8),
                           writer:         Option(PeerAddress) }
 ```
 
-The trace logs only the metadata of each `State` exchange — modality identity, the modality instance key as opaque bytes, sequencing, and the writer — never the value itself. Carrying the value would force this modality to fan out an arbitrarily-large stream (when `outputType` is itself a `Stream`), blocking other traffic on the same connection. Instance keys are carried as `Array(Byte)` because their type varies per event; consumers look up the referenced modality in the device's `scan.modalities` listing to recover the modality's `keyType` and decode the bytes.
+The trace logs only the metadata of each `State` exchange — modality identity, the modality instance key as opaque bytes, sequencing, and the writer — never the value itself, which may be arbitrarily large. Instance keys are carried as bytes, exactly as in `Subscribe`; consumers look up the referenced modality in the device's `scan.modalities` listing to recover the modality's `keyType` and decode the bytes.
 
-If the consumer cannot drain the trace stream as fast as events are produced, the resulting back-pressure can block the device's processing of further state messages on the node. A subscriber to `scan.messages` must drain promptly, or accept the impact on the device under load.
+Any `State` sent or received for a `scan.messages` modality, whether it is the one of this device or of the other one, must not be traced. Otherwise each
+event would cause another one, and this would never end.
+
+If events are produced faster than they can be sent, the device must drop some of them instead of delaying its other work. The gap
+in the `counter` shows the consumer that events are missing.
 
 ### Interoperability Modalities
 
@@ -1943,24 +2028,41 @@ Modality(
    inputType   = Unit
 )
 
-Modalities {
-   modalities:  Array(Modality),
-   typeCatalog: Array(TypeDefinition)        // User-defined types referenced from any modality
+Modalities = Array(Interface)
+
+Interface {
+   types:              String,                // Definitions of the types used by these modalities, as text
+   modalities:         Array(Modality)
 }
 
 Modality {
-   id:                 String,                // Identifier of this modality on this device
+   id:                 String(MaxInclusive(128)), // Identifier of this modality on this device
    name:               LocalizedText,
    description:        LocalizedMarkdownText,
    minimumIntentWait:  Duration,              // Minimum time to wait between inputs
    priority:           Priority,              // Default traffic priority for this modality
-   keyType:            Type,                  // The type identifying modality instances
-   outputType:         Type,                  // The type of the visible state of this modality
-   inputType:          Type                   // The type of the changeable part of the state
+   keyType:            String,                // The type identifying modality instances, as text
+   outputType:         String,                // The type of the visible state of this modality, as text
+   inputType:          String                 // The type of the changeable part of the state, as text
 }
 ```
 
-The `keyType`, `outputType`, and `inputType` fields are `Type` values (per `TYPES.md` §*Library Types > Type*, a `Type` value is an `Invocation`). Names appearing in those invocations resolve in two namespaces: built-in library types (`Array`, `Option`, `Stream`, `Set`, `UnsignedInteger`, `String`, `Boolean`, …) are known to every device, and any other name must resolve to a `TypeDefinition` in `typeCatalog`. The catalog is the transitive closure of all user-defined names reachable from any modality's three type fields, so a single `Modalities` value is self-contained — a peer reading it can fully reconstruct the structural type of every modality without further round-trips. The catalog is consumed by admin tooling (type-compatibility checks, transformation compilation, UI display); a device decoding values it itself produces or consumes does not need to walk the catalog at runtime, since its own modality types are baked into firmware.
+Types are published as text, in the syntax defined in `TYPES.md` (see §*Publishing Types as Text*). The `types` field contains type
+definitions, and `keyType`, `outputType` and `inputType` each contain a single type reference, such as `Unit` or
+`Array(Wire, size = MaxInclusive(20))`. Only administrative applications read these texts, to check whether modalities can be wired, to
+compile transformations and to display values. The device just stores and sends them, and never has to parse them. For
+modalities that are part of the firmware, the texts are constants that should be generated when the firmware is built.
+
+The `types` of an `Interface` must contain every definition its modalities need, directly or indirectly, except for the types
+that `TYPES.md` itself defines. This includes the types defined in this specification, because the device has to add its own
+maximums to them (see §Size Limits). An administrative application therefore needs no other source to understand a device.
+
+Names are only valid within their own `Interface`. The modalities of the firmware form one `Interface`, and each cluster of virtual
+modalities forms another. The same name may therefore be defined differently in each of them, and a firmware update can not
+change the meaning of a virtual modality.
+
+The modality declarations in this specification show types directly instead of as text, to make them easier to read. For example,
+`outputType = Rights` means that the field contains the text `Rights`.
 
 The `priority` field declares the default traffic priority for this modality. It indicates the importance
 of the data for network-level quality of service. See the Priority type definition and the Deterministic
@@ -1978,19 +2080,28 @@ stream, while a simple switch may set this type to `Unit`, to indicate that ther
 available.
 
 The returned listing must take the caller's rights into account. It must only list modalities to which the caller
-has at least some rights, but then it must list the modality in its entirety.
+has at least some rights, but then it must list the modality in its entirety. An `Interface` without any such modality must be
+left out. Otherwise its `types` may be returned completely, even if they contain definitions the caller does not need.
 
-The order of `modalities` in the returned listing is fixed for the lifetime of a firmware image: the position of a
-modality in this array is its `modalityIndex`, used by `IndexedModalityReference` in `Subscribe`, `Unsubscribe`, and
-`State` frames. Both peers of a wired connection acquire matching indexes by reading `scan.modalities` (typically
-through the admin tool at wiring time), so subscriptions reference modalities compactly by index rather than by string
-id. A firmware update may renumber modalities; admin tooling re-reads `scan.modalities` and updates `scan.wiring`
-accordingly.
+Modalities are only ever referenced by their `id`. The order of `modalities` in the listing has no meaning, so modalities may be
+added, removed or rearranged without influencing the others.
+
+The types behind an `id` must never change. If the `keyType`, `outputType` or `inputType` of a modality changes, for example with
+a firmware update, the modality must get a new `id`, such as `"cabin-temperature-2"` instead of `"cabin-temperature"`. The old `id` then no longer
+exists, so existing wires and rights that refer to it stop working instead of misinterpreting values, until the user
+defines them again. A change that does not affect the types must not change the `id`, because it would break
+wires for no reason. The `scan.*` ids are fixed by this specification; a device may still change
+its own maximums for these modalities (see §Size Limits), since they do not influence the encoding.
+
+Devices do not check whether this rule is followed. An administrative application should remember the types it used
+when it defined a wire, and warn the user if they are different later under the same `id`.
+
+The encoded value of a `keyType` must not be longer than 128 bytes, so that it fits into the `instanceKey` of a `Subscribe`.
 
 This modality is itself the bootstrapping point for discovery: every device implements it at the fixed `id`
 `scan.modalities`, so an admin tool that has just connected can subscribe to it without prior knowledge of the
 device's interface. Two pre-wired peers in normal operation typically do not subscribe to it at all — their
-`scan.wiring` already encodes the indexes they need.
+`scan.wiring` already contains the ids they need.
 
 #### Virtual Modalities
 
@@ -2009,7 +2120,8 @@ Modality(
 VirtualModalityClusters = Array(VirtualModalityCluster)
 
 VirtualModalityCluster {
-   accType:    Type,                  // bounded; must contain no Stream
+   types:      String,                // Definitions of the types used by this cluster, as text
+   accType:    Type,                  // The type of the accumulator
    members:    Array(ClusterMember)
 }
 
@@ -2022,10 +2134,16 @@ ClusterMember {
 A cluster defines a set of local modalities (its *members*) on the device. Each member is a fully ordinary modality:
 it appears in the device's `scan.modalities` listing, can be subscribed to, can receive intents, and is wired to
 remote modalities through `scan.wiring` like any other modality. Other peers see no difference between a cluster
-member and a native modality. The cluster itself is a host-internal arrangement and does not appear on the wire.
+member and a native modality. The cluster itself is a host-internal arrangement. It is only visible in `scan.modalities`, where
+its members form their own `Interface`, with the `types` supplied by the cluster.
+
+As for any other modality, the types behind the `id` of a member must never change (see *Modality Listing*). An administrative application that
+changes the types of a member must therefore give it a new `id`, for example by including a version number. The old
+member no longer exists then, and its subscriptions end. If only the transformation changes, the `id` stays the
+same and all wires keep working.
 
 A cluster has a single **accumulator** of the declared `accType`. The accumulator is private to the cluster,
-structurally bounded (it must contain no `Stream`), held in host memory, and is the only persistent cross-message
+held in host memory, and is the only persistent cross-message
 context. It is also the only carrier of cross-member coupling between successive invocations. On cold boot the
 accumulator is initialized to its type's default value.
 
@@ -2059,7 +2177,7 @@ admin tool is responsible for proving that the source expression admits this inc
 
 Alongside the accumulator, the host holds a **run stack** for the duration of one run. The stack is a sequence of
 typed frames that mirrors the input value's structural traversal: each frame corresponds to entry into one of the
-input's structural sub-elements (a struct's content, a union's variant, an array/set/stream's item) and is pushed
+input's structural sub-elements (a struct's content, a union's variant, an array/set's item) and is pushed
 on entering that sub-element and popped on leaving. A frame holds bounded per-sub-element compiler-managed memory:
 sibling captures (input scalars seen earlier whose values an output position references at a structurally later
 moment), in-flight fold accumulators, and union discriminators. Each frame's size and the maximum stack depth are
@@ -2074,16 +2192,12 @@ There is no buffering of input events and no roll-back of accumulator changes: t
 incrementally as the input is consumed, and a connection drop mid-message leaves it at whatever the last
 successful step produced. Transformations that need all-or-nothing semantics encode them in the accumulator
 themselves (typically with an explicit "in-progress" field cleared by the end-of-input signal the bytecode
-receives when the input value structurally completes; endless-stream inputs never reach this signal).
+receives when the input value structurally completes).
 
 The host maintains, per member whose output is being produced in the current run, an open outgoing `State` frame
-to wired peers, writing events into it as the bytecode produces them:
-
-* For a member whose `outputType` contains a top-level `Stream`, the outgoing frame stays open as long as the
-  bytecode keeps producing events for it; items flow live to subscribers.
-* For a member whose `outputType` contains no `Stream`, the outgoing frame carries one complete value. The host
-  tracks structural depth and closes the frame when depth returns to zero; that closure is the LWW write, stamped
-  with the host's monotonically increasing counter for that member's group.
+to wired peers, writing events into it as the bytecode produces them. The frame carries one complete value. The host
+tracks structural depth and closes the frame when depth returns to zero; that closure is the LWW write, stamped
+with the host's monotonically increasing counter for that member's group.
 
 Outgoing writes the host produces from a transformation's outputs do not retrigger any cluster member's
 transformation; they flow only outward to wired peers via LWW. Each cluster member participates in its own LWW
@@ -2121,6 +2235,29 @@ Note, that in order for these wirings to work, the necessary PSKs to contact the
 
 Note, that the remote device will be the authoritative device for this wiring.
 
+If the local modality of a wire does not exist, the device must ignore the wire and log this. If the remote modality does not exist,
+the remote device ignores the subscription and logs it (see *Subscribe*). In both cases the wire has no effect, and all other wires
+keep working. The device does not have to delete such a wire.
+
+A remote device only looks for the modality when it receives the subscription. An administrative application should therefore install
+virtual modalities and grant rights before it writes the wires that need them. Otherwise the wire only starts to work
+with the next logical connection.
+
+Before an administrative application writes a wiring, it must check that:
+
+* the types of the two modalities are assignable in both directions (see §Modality Instances, Groups, and State Convergence),
+* the wiring stays within the size limits the device has published (see §Size Limits), and
+* the new configuration fits into the memory of *both* devices, because both need memory for the connection.
+
+For the last check, the application takes the free memory of each device from `scan.health` (`hardMax` minus `value`). From this
+it subtracts `connectionMemory`, if the two devices are not connected yet, and `wireMemory` for each new wire on the device that
+holds it. The same check applies before installing a virtual modality cluster, using the memory requirements stated in its compiled
+transformations. If something does not fit, the application must tell the user which device lacks memory instead of
+writing the configuration.
+
+The devices do not need to repeat these calculations. A device only compares the memory requirements stated in a compiled
+transformation with its own budget when it loads the program (see §Virtual Modalities).
+
 ### Miscellaneous Modalities
 
 There are optional modalities devices may choose to implement.
@@ -2149,22 +2286,16 @@ this locator function may switch itself off after a given time period.
 ### Common Type Definitions
 
 ```
-// A reference to a modality by its position in the responder's scan.modalities listing.
-IndexedModalityReference(keyType: Type) {
-   modalityIndex:       VariableLengthInteger(8), // The index in scan.modalities.modalities
-   modalityInstanceKey: keyType                   // The key of the modality instance
-}
-
 // A reference to a modality in the whole system, potentially local
-RemoteModalityReference(keyType: Type) {
+RemoteModalityReference {
    peer:                 PeerAddress,
-   modalityReference:    LocalModalityReference(keyType)
+   modalityReference:    LocalModalityReference
 }
 
 // A reference to a local modality, relative a peer
-LocalModalityReference(keyType: Type) {
-   modality:             String,
-   modalityInstanceKey:  keyType
+LocalModalityReference {
+   modality:             String(MaxInclusive(128)),               // The id of the modality
+   modalityInstanceKey:  Array(Byte, size = MaxInclusive(128))    // Encoded value of the modality's keyType
 }
 
 // Traffic priority for network-level quality of service
@@ -2184,7 +2315,7 @@ URI = String
 // Represents content that is typed by mime-type
 Media {
    mimeType:    String,
-   content:     Stream(Byte)
+   content:     Array(Byte)
 }
 
 // --- Display / human-readable text ---
@@ -2228,33 +2359,28 @@ Icon = Media
 //       needed for any modality, and how unsynchronised devices behave.
 Timestamp = SignedInteger(8)
 
-// TODO: TimeInterval — a span of time. Probably milliseconds as Long.
+// TODO: TimeInterval — a span of time.
 //       Confirm range/resolution requirements (uptime can be years).
-TimeInterval = Long
+TimeInterval = Measurement("ms", Long)
 
 // Same wire shape as TimeInterval; named for use in subscription rate fields.
 Duration = TimeInterval
 
 // --- Physical quantities ---
 
-// TODO: confirm units, range, resolution for the quantities below. They are
-//       used by scan.health and may need wrapping in a Measurement-like
-//       structure that carries the unit explicitly.
+// The unit is part of the type and is not sent (see Measurement in TYPES.md).
+// TODO: confirm range and resolution for the quantities below. They are
+//       used by scan.health.
 
 // Percentage 0–100, one byte.
-Percent = UnsignedInteger(1, constraint = Range(min = 0, max = 100))
+Percent = Measurement("%", UnsignedInteger(1, constraint = Range(min = 0, max = 100)))
 
-// TODO: Voltage — volts. FloatingPoint(4)?
-Voltage = FloatingPoint(4)
+Voltage     = Measurement("V", FloatingPoint(4))
+Current     = Measurement("A", FloatingPoint(4))
+Temperature = Measurement("°C", FloatingPoint(4))
 
-// TODO: Current — amperes. FloatingPoint(4)?
-Current = FloatingPoint(4)
-
-// TODO: Temperature — degrees Celsius. FloatingPoint(4)?
-Temperature = FloatingPoint(4)
-
-// TODO: Information — bytes of memory/storage. UnsignedInteger(8)?
-Information = UnsignedInteger(8)
+// Bytes of memory/storage.
+Information = Measurement("B", UnsignedInteger(8))
 
 // --- Limit-bracketed measurement ---
 
@@ -2520,7 +2646,7 @@ associated value through its subscriptions. Any participant may write a new
 value; every other participant then observes the change. The group does not
 require every member to store the value; values flow on the wire when they
 are needed, so participants with limited memory -- and modalities whose value
-is very large or streaming -- still take part fully.
+is very large -- still take part fully.
 
 The user-observable consequences are:
 
@@ -2582,9 +2708,8 @@ to the resolution principle.
 a non-sent message from the same modality with a new one. Queued obsolete messages have no value
 to a controller and would likely only contribute to the problems causing the backpressure in
 the first place.
-* In case of streaming messages implement custom *drop* policy based on the data. For example
-in video streams drop obsolete frames, or in case of progressive video drop literal resolution
-until the backpressure is eased.
+* In case of a feed, such as a log, keep a limited number of unsent items and drop the rest (see *Feeds* in the
+Modalities Layer).
 
 The two mechanisms are orthogonal. Modality-level backpressure handles per-modality
 receiver-processing contention precisely, at zero cost when there is no contention.
@@ -2663,8 +2788,8 @@ to be adjusted.
 
 Note, that while the rate does not require constant adjustment, devices may decide to alter rate
 for use-case specific reasons. For example the user navigates away from a screen, then the device presumably 
-no longer needs the data presented on that screen. The device should set the rate for data it doesn't need
-to 0, and then back again when it actually needs it.
+no longer needs the data presented on that screen. The device should set the `minimumSendWait` for data it doesn't need
+to `None`, and then back again when it actually needs it.
 
 This also means that device vendors and implementers do not need to guess proper timing and message
 rates for downstream devices.
@@ -2743,7 +2868,7 @@ traffic (the subscription override if present, otherwise the modality default):
 | Critical | EF (Expedited Forwarding) | 46 | Safety-critical control (autopilot, steering, engine) |
 | Normal | AF41 (Assured Forwarding) | 34 | Regular modality state (sensors, switches, displays) |
 | Management | AF21 (Assured Forwarding) | 18 | Device management (health, logs, configuration) |
-| Bulk | BE (Best Effort) | 0 | Large transfers (firmware, backup, media streams) |
+| Bulk | BE (Best Effort) | 0 | Large transfers (firmware, backup, pictures) |
 
 DSCP is set per-socket, not per-packet. When a TCP connection carries subscriptions with
 different priorities, devices must set the connection's DSCP to the highest effective priority

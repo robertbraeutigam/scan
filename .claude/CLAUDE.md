@@ -40,7 +40,7 @@ SCAN is a peer-to-peer, end-to-end-encrypted protocol for data acquisition and d
 
 ## TYPES.md (Separate Sub-Spec)
 
-The type system is intentionally minimal and uniform: aggregates are just built-in parametric types (`Array`, `DynamicArray`, `Struct`, `Union`, `Stream`, `Option`), not dedicated syntax. Numeric primitives are `UnsignedInteger` / `SignedInteger` / `VariableLengthInteger` / `FloatingPoint` parameterized by byte size, all big-endian. At most one `Stream` per message, always last. Several sections (binary representations, subset determination, transformation language) are still `TODO` — expect to be asked to draft these.
+The type system is intentionally minimal and uniform: aggregates are just built-in parametric types (`Array`, `DynamicArray`, `Struct`, `Union`, `Option`), not dedicated syntax. Numeric primitives are `UnsignedInteger` / `SignedInteger` / `VariableLengthInteger` / `FloatingPoint` parameterized by byte size, all big-endian. There is no stream type: a feed (e.g. logs) sends each item as a separate `State`, see *Feeds* in `README.md`. Several sections (binary representations, subset determination, transformation language) are still `TODO` — expect to be asked to draft these.
 
 ## Working on the Spec
 

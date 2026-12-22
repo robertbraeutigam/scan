@@ -34,11 +34,11 @@ A type may list any number of constructors separated by `|`. If a type has exact
 LogLine {
    severity: Severity,
    time: Timestamp,
-   line: String
+   line: String(MaxInclusive(256))
 }
 ```
 
-is shorthand for `LogLine = LogLine { severity: Severity, time: Timestamp, line: String }`.
+is shorthand for `LogLine = LogLine { severity: Severity, time: Timestamp, line: String(MaxInclusive(256)) }`.
 
 Types and constructors live in separate namespaces. A constructor name is a tag used to discriminate within its type and cannot be used on its own as a type elsewhere.
 
@@ -59,7 +59,7 @@ The `FloatingPoint` type has a size parameter, which is either 4 or 8, correspon
 The `UnsignedInteger` and `SignedInteger` numbers may have sizes of 1, 2, 4 or 8, corresponding to the usual number types:
 byte, word, int, long.
 
-The `VariableLengthInteger` is a number stored as a variable number of bytes. On each byte except the last the highest bit indicates that a byte still follows, which means the last byte may use the high bit for representing the value itself — it does not have to be 0. This is useful when lower numbers are much more likely, resulting in more efficient packing. The `maxSizeInBytes` parameter bounds the wire size (1 to 8 inclusive); the actual number of bytes used varies by value. A VLI with `maxSizeInBytes=1` is just a normal unsigned byte.
+The `VariableLengthInteger` is a number stored as a variable number of bytes. On each byte except the last the highest bit indicates that a byte still follows, which means the last byte may use the high bit for representing the value itself — it does not have to be 0. This is useful when lower numbers are much more likely, resulting in more efficient packing. The `maxSizeInBytes` parameter bounds the wire size (1 to 8 inclusive); the actual number of bytes used varies by value. With `maxSizeInBytes=n` the largest value is 2^(7n+1) − 1, so `VariableLengthInteger(8)` holds 57 bits, not 64. A VLI with `maxSizeInBytes=1` is just a normal unsigned byte.
 
 All values are stored in big-endian ordering.
 
@@ -68,13 +68,14 @@ All values are stored in big-endian ordering.
 The type system defines following built-in aggregate types:
 * Array
 * Set
-* Stream
 
 An `Array` is an ordered aggregation of multiple values of the given type. The number of items is bounded by a `Constraint` passed as the `size` parameter; an integer literal is sugar for a fixed count. When the constraint admits only a single length the count is fixed by the type and is not written on the wire; otherwise the count is written alongside the value.
 
+`size` has no default, and it must have a **largest admitted length** (see *Array Sizes Must Be Bounded* below). There are no unbounded arrays.
+
 ```
-HourlyMeasurements = Array(Measurement, size = 24)      // exactly 24, no count on the wire
-Events             = Array(Event)                        // unbounded (size = All), count on the wire
+HourlyTemperatures = Array(Temperature, size = 24)      // exactly 24, no count on the wire
+Events             = Array(Event, size = MaxInclusive(50)) // 0..50, count on the wire
 Handshake          = Array(Byte, size = MaxInclusive(128)) // 0..128, count on the wire
 ```
 
@@ -86,18 +87,11 @@ Flags = IPv4 | IPv6
 EnabledProtocols = Set(Flags)
 ```
 
-A `Stream` is a potentially infinite sequence of values of the given type:
+Every value is finite, and there is no type for an endless sequence. A feed that never ends, such as a log, is sent as separate values, one for each item.
 
-```
-Samples      = Stream(FloatingPoint(4))
-VideoContent = Stream(Byte)
-```
+The number of items is written before the items themselves. A sender must therefore know the length of an array before it starts to send it, even if the array is too large to be held in memory.
 
-A `Stream` has no terminator on the wire, so it will never terminate explicitly. It can only terminate implicitly if the communication frame it is in ends. 
-Consequently any data or information following a Stream in any structure will never be written nor read, so realistically any message may only contain
-one `Stream` and only as the last position in its data structure.
-
-Bulk byte content — file content, firmware images, UTF-8 strings, live media — is expressed as `Array(T, size)` or `Stream(T)` where *T* is a 1-byte primitive (`UnsignedInteger(1)`, `SignedInteger(1)`, `VariableLengthInteger(1)`). On the wire, each element is one byte interpreted per *T*; how a decoder delivers those bytes to its consumer is implementation-defined, but is expected to be in batches rather than one element at a time (see *Incremental Consumption*).
+Bulk byte content — file content, firmware images, UTF-8 strings — is expressed as `Array(T, size)` where *T* is a 1-byte primitive (`UnsignedInteger(1)`, `SignedInteger(1)`, `VariableLengthInteger(1)`). On the wire, each element is one byte interpreted per *T*; how a decoder delivers those bytes to its consumer is implementation-defined, but is expected to be in batches rather than one element at a time (see *Incremental Consumption*).
 
 ```
 Firmware = Array(Byte, size = MaxInclusive(1048576))
@@ -125,13 +119,15 @@ Constraint = All
            | Not           { inner: Constraint            }
 ```
 
-`Number` stands for any numeric literal. `Constraint` is not generic: at each use site the compiler validates that the literals inside fit the target numeric type (e.g. `0.5` is rejected where an integer type is expected).
+`Number` stands for any numeric literal. It exists only inside `Constraint`, at compile time, and is not a type a value can have. Because a `Constraint` is never encoded, `allowed` needs no `size`; it is written as a list literal, e.g. `Values([1, 2, 4])`, also for a single value. `Constraint` is not generic: at each use site the compiler validates that the literals inside fit the target numeric type (e.g. `0.5` is rejected where an integer type is expected).
 
 `Range(min, max)` is equivalent to `Intersection(MinInclusive(min), MaxInclusive(max))`; the compiler treats it as sugar for that form, so it needs no separate evaluation rule.
 
+A constraint that admits no value at all, such as `Range(min = 5, max = 1)`, is a compile-time error.
+
 **Constraints are just parameter values.** A `Constraint` is passed to a type parameter like any other argument; nothing in the surface syntax marks it as special. The only thing that makes constraints useful is that certain **built-in** types accept `Constraint`-typed parameters and hardcode their effect on the value set. The compiler evaluates these parameters at compile time and erases them — no `Constraint` value exists at runtime. User-defined types do not interpret constraints themselves; if a user type wants its values constrainable, it declares a `Constraint`-typed parameter and threads it into a built-in that does.
 
-Consequently there is no way to "constrain an arbitrary user type" from outside. If you want a narrower version of a user-defined sum type, define a narrower sum type — *Type Membership* recognises a value as belonging to any sum type whose constructors cover its shape, so no type-to-type relation is consulted.
+Consequently there is no way to "constrain an arbitrary user type" from outside. If you want a narrower version of a user-defined sum type, define a narrower sum type — *Type Membership* recognises a value as belonging to any sum type whose constructors cover its shape, so membership consults no type-to-type relation.
 
 ##### Where constraints are interpreted
 
@@ -139,9 +135,17 @@ Each built-in below declares the `Constraint`-typed parameters it accepts and fi
 
 * `UnsignedInteger(sizeInBytes, constraint: Constraint = All)`, `SignedInteger(sizeInBytes, constraint: Constraint = All)`, `VariableLengthInteger(maxSizeInBytes, constraint: Constraint = All)` — `constraint` narrows the integer value. All `Constraint` forms are accepted; literals must be integers fitting the declared size.
 * `FloatingPoint(sizeInBytes, constraint: Constraint = All)` — `constraint` narrows the float value. All forms accepted **except** `Values` and `MultipleOf`: both rest on value equality, which is unreliable for floating-point representations.
-* `Array(elementType, size: Constraint = All)` — `size` narrows the number of elements. All forms accepted; literals must be non-negative integers. An integer literal `n` is shorthand for `Values({n})` (exactly `n` elements).
+* `Array(elementType, size: Constraint)` — `size` narrows the number of elements. All forms accepted, provided there is a largest admitted length; literals must be non-negative integers. An integer literal `n` is shorthand for `Values([n])` (exactly `n` elements).
 * `Set(elementType)` — declares no `Constraint` parameters. The element type is itself the constraint: it must be a sum of bare-identifier constructors, and every value of that type either is or is not in the set.
-* `Stream(elementType)`, `Unit` — declare no `Constraint` parameters. (`Stream` is unbounded by definition; `Unit` has exactly one value.)
+* `Unit` — declares no `Constraint` parameters, because it has exactly one value.
+
+##### Array Sizes Must Be Bounded
+
+The `size` of every `Array`, and therefore of every `String`, must have a largest admitted length, which may be at most 2^57 − 1. How the constraint is written does not matter: `MaxInclusive(16)` and `Union(Values([4]), Values([16]))` are both bounded. `All`, `MinInclusive(1)` and `Not(Values([0]))` are not, and are compile-time errors on their own.
+
+This makes the memory needed to store any value known in advance. The type system sets no maximum itself: whoever defines the type chooses one.
+
+A specification may publish a definition that leaves the maximum to the implementer, by omitting `size` or by giving only a minimum. Such a definition is incomplete. The implementer must supply the maximum before the type can be used, and must keep the minimum if one is given.
 
 ##### Worked examples
 
@@ -156,7 +160,7 @@ TableLegNumber = UnsignedInteger(1, constraint = Range(min = 1, max = 4))
 
 ```
 OddPercent = UnsignedInteger(1, constraint =
-    Intersection(Range(min = 1, max = 100), Not(Values(50))))
+    Intersection(Range(min = 1, max = 100), Not(Values([50]))))
 ```
 
 A thermostat setpoint in 0.5° increments, between 15° and 30° inclusive — combining a range with `MultipleOf`, where the target type must be integer since `MultipleOf` is not accepted on `FloatingPoint`. One way is to represent the setpoint as tenths of a degree:
@@ -166,17 +170,18 @@ Setpoint = UnsignedInteger(2, constraint =
     Intersection(Range(min = 150, max = 300), MultipleOf(5)))
 ```
 
-A `Measurement` that wants its value constrainable declares a `Constraint` parameter and threads it into its value field. Exclusive upper bound here:
+A user-defined type that wants one of its values constrainable declares a `Constraint` parameter and threads it into the field. Exclusive upper bound here:
 
 ```
-Measurement(unit: String, valueConstraint: Constraint = All) {
+Sample(valueConstraint: Constraint = All) {
+    time:  Timestamp,
     value: FloatingPoint(8, constraint = valueConstraint)
 }
 
-Voltage = Measurement("V", Intersection(MinInclusive(0.0), MaxExclusive(48.0)))
+LowVoltageSample = Sample(Intersection(MinInclusive(0.0), MaxExclusive(48.0)))
 ```
 
-Note that `Measurement` does not interpret `valueConstraint` — it only forwards the value to `FloatingPoint`, which does.
+Note that `Sample` does not interpret `valueConstraint` — it only forwards the value to `FloatingPoint`, which does.
 
 A length-bounded byte string:
 
@@ -194,31 +199,31 @@ DisplaySeverities = Set(DisplaySeverity)
 
 #### Type
 
-`Type` is the kind of all types — every built-in (`UnsignedInteger`, `Struct`, `Stream`, `Array`, …) and every user-defined type is an inhabitant. It exists so that parametric types can abstract over a type argument:
+`Type` is the kind of all types — every built-in (`UnsignedInteger`, `Array`, `Set`, …) and every user-defined type is an inhabitant. It exists so that parametric types can abstract over a type argument:
 
 ```
 Option(contentType: Type) = None | Some { value: contentType }
 
-Array(elementType: Type, size: Constraint = All)
+Array(elementType: Type, size: Constraint)
 ```
 
-A field declared `someField: Type` is the same idea promoted to first-class status: it accepts any type as its argument. This lets a type travel as data through the type-language — a SCAN modality, for example, declares `outputType: Type` and is instantiated with `outputType = DeviceInformation`.
-
-`Type` has no wire form. The compiler resolves every use of `Type` while assembling a concrete type definition: parametric type arguments are substituted, type aliases are dereferenced, surface-level conveniences (type names, field names, constructor names, parameter defaults, `Constraint` expressions on numeric primitives) are evaluated and erased, and the resulting structural shape is what *Values Binary Representation* walks. Concretely:
+`Type` has no wire form, so a value can not contain a `Type`. If a type has to be sent, it is sent as text (see *Publishing Types as Text*). The compiler resolves every use of `Type` while assembling a concrete type definition: parametric type arguments are substituted, type aliases are dereferenced, surface-level conveniences (type names, field names, constructor names, parameter defaults, `Constraint` expressions on numeric primitives) are evaluated and erased, and the resulting structural shape is what *Values Binary Representation* walks. Concretely:
 
 * A surface type like `Option(Double)` materialises to a single-discriminator union with two constructors (an empty one and one carrying an 8-byte float). The constructor names `None` and `Some` are erased; only their position and field types remain.
-* `Array(Byte, size = MaxInclusive(128))` materialises to an array whose count is encoded as a `VariableLengthInteger` sized to fit `0..128`. The numeric `Constraint` parameters on `UnsignedInteger`/`SignedInteger`/`VariableLengthInteger`/`FloatingPoint` are checked at compile time and erased.
+* `Array(Byte, size = MaxInclusive(128))` materialises to an array with its count on the wire. The limit itself is erased: it does not influence the encoding. The numeric `Constraint` parameters on `UnsignedInteger`/`SignedInteger`/`VariableLengthInteger`/`FloatingPoint` are checked at compile time and erased.
 * `Set(T)` materialises to a fixed-width bit run whose length is the number of bare-identifier constructors of `T`; the element type itself does not appear on the wire.
 * Type aliases (`Byte = UnsignedInteger(1)`, `String = Array(Byte, ...)`, etc.) are dereferenced.
 
 The textual surface still distinguishes named types and named constructors for human readability and for *Type Membership* (which matches union variants by name and field signature). Membership therefore operates on a value paired with the surface-level type description, not on a value paired with a `Type` value.
+
+This erasure concerns the encoding only. Names, parameters and constraints remain part of the type, and *Assignability* is decided before anything is erased.
 
 ### Type Parameters
 
 Types can take parameters, which may be values or other types. Parameters are declared by name with a type, and may have defaults:
 
 ```
-Measurement(unit: String) { value: Double }
+Measurement(unit: String, valueType: Type) { value: valueType }
 
 Option(contentType: Type) = None | Some { value: contentType }
 
@@ -228,12 +233,12 @@ Buffer(size: UnsignedInteger = 256) { data: Array(Byte, size) }
 At the call site, arguments may be passed positionally or by name:
 
 ```
-HourlyMeasurements = Array(Measurement, size=24)
+HourlyTemperatures = Array(Temperature, size=24)
 ```
 
 When defaults are present, positional arguments bind left-to-right; to override a later default without restating the earlier ones, switch to the named form.
 
-A parameter whose value is bound at definition time (e.g. `unit` in `Measurement`) is a compile-time constant and is **not** encoded with the value on the wire.
+A parameter whose value is bound at definition time (e.g. `unit` in `Measurement`) is a compile-time constant and is **not** encoded with the value on the wire. It is still part of the type: `Measurement("V", Double)` and `Measurement("A", Double)` are two different types, although their values are encoded in the same way.
 
 ### Type Aliases
 
@@ -243,17 +248,21 @@ An alias gives a new name to an existing type without introducing a new construc
 <name> = <type reference>
 ```
 
+An alias is transparent: it stands for its right-hand side, and two aliases of the same type are the same type. To create a type that is different from others, define a new one, or use a parameter as `Measurement` does.
+
 The right-hand side is a single type reference. Examples:
 
 ```
 Word     = UnsignedInteger(2)
-Bytes    = Array(Byte)
+Address  = Array(Byte, size = 4)
 PortNumber = UnsignedInteger(2, constraint = Range(min = 1, max = 65535))
 ```
 
 (The `Byte`, `Long`, `Double`, and `String` aliases used elsewhere in this document are defined once and for all in *Library Types* below.)
 
 An alias is distinguished from a type definition by its right-hand side. If the RHS contains `|`, or ends in a `{ ... }` struct body, it defines a new type; otherwise it is an alias. The collision case — an RHS that is a bare identifier, which could in principle be read as a type definition with a single no-data constructor — is always read as an alias, since such a type would be isomorphic to `Unit` and carries no information. The collapse form (`Foo { ... }`) still covers the useful struct-definition cases.
+
+An alias may have parameters, as `String(size: Constraint) = Array(Byte, size)` does, but it must use each of them on its right-hand side. An unused one would be lost without notice when the alias is replaced, so it is a compile-time error. A type definition may have parameters it does not use in its body, such as the `unit` of `Measurement`.
 
 ### Value Instantiation
 
@@ -274,12 +283,40 @@ MinInclusive(bound = 0)
 For a single-constructor type the constructor name and the type name coincide, so the same syntax constructs values of struct-shaped types directly:
 
 ```
-Measurement(unit = "V", value = 12.5)
+Measurement(unit = "V", valueType = Double, value = 12.5)
 
 LogLine(severity = Error, time = now, line = "disk full")
 ```
 
+If the type has parameters, their arguments are given together with the fields, as `unit` and `valueType` are here.
+
 Bare-identifier constructors carry no fields and are written without parentheses (`None`, `All`, `Error`).
+
+A value of an `Array` type is written as a list in square brackets: `[1, 2, 4]`, or `[]` for an empty one.
+
+### Publishing Types as Text
+
+A device may have to describe its types to others. It does this with the textual language itself, so there is no separate binary form for types. There are two kinds of such texts:
+
+* A **type reference** describes a single type, for example `Array(Temperature, size = 24)`.
+* A **list of type definitions** contains any number of type definitions and aliases, one after the other. Their order has no meaning.
+
+The following rules apply to both:
+
+* The text is encoded in UTF-8.
+* Spaces and line breaks only separate names and have no other meaning, so a text may be shortened by removing all others.
+* A comment starts with `//` and ends at the end of the line. It is not part of the type, but may be shown to the user.
+* The names defined in *Built-in "Primitive" Types*, *Built-In "Aggregate" Types*, *Parameter-Only Types* and *Library Types* are always available. They must not be defined again.
+* Any other name must be defined in the accompanying list of definitions, exactly once.
+
+For example, this list of definitions could accompany the type reference `Array(Reading, size = MaxInclusive(10))`:
+
+```
+Temperature = Measurement("°C", FloatingPoint(4))
+Reading { sensor: String(MaxInclusive(32)), value: Temperature }
+```
+
+The names of aliases do not influence *Assignability*, but they remain visible in the text. An application can therefore use them as a hint, for example to display a `URI` as a link.
 
 ## Library Types
 
@@ -312,12 +349,30 @@ The standard "value or absence" sum type. Used everywhere a field may be missing
 ### String
 
 ```
-String(size: Constraint = All) = Array(Byte, size)
+String(size: Constraint) = Array(Byte, size)
 ```
 
-A length-bounded byte string. The `size` parameter forwards to the underlying `Array`, so the same `Constraint` forms are accepted (e.g. `String(MaxInclusive(128))` for an "at most 128 bytes" string, `String(Range(min = 1, max = 64))` for "between 1 and 64 bytes inclusive"). Unconstrained `String` is unbounded.
+A length-bounded byte string. The `size` parameter forwards to the underlying `Array`, so the same `Constraint` forms are accepted (e.g. `String(MaxInclusive(128))` for an "at most 128 bytes" string, `String(Range(min = 1, max = 64))` for "between 1 and 64 bytes inclusive"). Like an `Array`, a `String` must have a largest admitted length, and there is no default.
 
 Note, that strings are not bound by characters but by the overall bytes needed. This is specifically for protocol clarity.
+
+### Measurement
+
+```
+Measurement(unit: String, valueType: Type) { value: valueType }
+```
+
+A number together with its unit. For example:
+
+```
+Voltage     = Measurement("V", FloatingPoint(4))
+Temperature = Measurement("°C", FloatingPoint(4))
+Humidity    = Measurement("%", UnsignedInteger(1, Range(min = 0, max = 100)))
+```
+
+The unit is part of the type and is not sent with the value, so a `Measurement` is encoded exactly like its `valueType`. Because the units differ, a `Voltage` cannot be used where a `Temperature` is expected.
+
+The type system does not interpret units. They are plain text, and two units are the same only if their text is the same. Recognising units, different spellings of them, or conversions between them is left to administrative applications.
 
 ## Values Binary Representation
 
@@ -328,7 +383,7 @@ The wire form carries only the value — nothing describes the type. Both sides 
 
 ### Principles
 
-The encoding is byte-oriented for bulk data and bit-packed for sub-byte fields. Bit state is global to a value — sub-byte writes (union discriminators, `Boolean`s, members of a `Set`) share bytes across struct fields, across union discriminator-and-body, across array/stream/set items, and across aggregate boundaries. There is no byte-alignment forced by any structural boundary; the only forced flushes are the bit byte filling up and a buffer cap (see *Bit-byte buffer cap*) that bounds the encoder/decoder's working state.
+The encoding is byte-oriented for bulk data and bit-packed for sub-byte fields. Bit state is global to a value — sub-byte writes (union discriminators, `Boolean`s, members of a `Set`) share bytes across struct fields, across union discriminator-and-body, across array/set items, and across aggregate boundaries. There is no byte-alignment forced by any structural boundary; the only forced flushes are the bit byte filling up and a buffer cap (see *Bit-byte buffer cap*) that bounds the encoder/decoder's working state.
 
 ### Encoder and Decoder State
 
@@ -337,7 +392,7 @@ Both sides keep:
 * a **cursor** — current byte offset into the output or input, and
 * an **active bit byte** — either `None`, or a pair (byte position, bits already used, `0..7`).
 
-The state is global to a value — it carries across all fields, items, and aggregate boundaries. Encode and decode terminate when the type walk completes (or for `Stream`, when the transport ends); any bit byte still partially filled at termination is closed in place — its unused slots remain `0`.
+The state is global to a value — it carries across all fields, items, and aggregate boundaries. Encode and decode terminate when the type walk completes; any bit byte still partially filled at termination is closed in place — its unused slots remain `0`.
 
 ### Writing a k-bit Value
 
@@ -371,25 +426,25 @@ The cap costs at most 7 wasted bits per 32 bytes (≈ 2.7 %) and only applies in
 
 **Multi-constructor type** `T = C₀ | ... | Cₙ₋₁` — a `⌈log₂ n⌉`-bit discriminator is written (via the bit-packing rule) carrying the zero-based index of the selected constructor in declaration order, followed by that constructor's fields. Bit state carries across both. If *n* = 1 the discriminator occupies 0 bits and nothing is written for it.
 
-**Array(T, size = C)** — if *C* admits more than one length, the item count is written first as `VariableLengthInteger(v)`, where *v* is the smallest size in `1..8` such that `VariableLengthInteger(v)` can represent every length admitted by *C* (and *v* = 8 if *C* is `All`); when *C*'s lower bound is a positive number *m*, the value written is `actualCount − m` and the decoder adds *m* back. If *C* admits exactly one length, no count is written — the decoder reads that fixed number of items straight from the type. The count (if any) is followed by that many encodings of *T*, with bit state carrying through the count and across items just as it carries across struct fields.
+**Array(T, size = C)** — if *C* admits more than one length, the item count is written first as `VariableLengthInteger(8)`. If *C* admits exactly one length, no count is written — the decoder reads that fixed number of items straight from the type. The count (if any) is followed by that many encodings of *T*, with bit state carrying through the count and across items just as it carries across struct fields.
+
+The count is always written in full and in the same way, whatever the limits in *C* are. Two devices that declare different maximums for the same array therefore still encode it identically (see *Assignability*).
 
 **Set(T)** — *T*'s constructors are all bare identifiers, so *T* has a fixed value space of *K* members. The set is encoded as a *K*-bit run in the bit stream: bit *i* (counted MSB-first from the position at which the set begins) is 1 iff constructor *i*, in declaration order, is a member. No count is written and no padding to a byte boundary is added — the run of *K* bits participates in the surrounding bit state like any other sub-byte write.
 
-**Stream(T)** — a concatenation of *T*-encodings, running until the enclosing transport frames end. No count, no terminator. Bit state carries across items as it does in an `Array`.
-
-**Constraint**, **Type** — no encoding. These are parameter-only types (see *Parameter-Only Types*); they are evaluated and erased by the compiler before any value is encoded, and they cannot appear as a field type in a runtime value.
+**Constraint**, **Type** — no encoding. These are parameter-only types (see *Parameter-Only Types*); they are evaluated and erased by the compiler before any value is encoded, and they cannot appear as a field type in a runtime value. A type can only be sent as text (see *Publishing Types as Text*).
 
 ### Incremental Consumption
 
-The encoding above is sequential — byte by byte for byte-aligned data, bit by bit within an active bit byte — and the decoder advances through the input cursor by cursor without ever needing to look ahead beyond the bounded primitive currently being read. Memory consumed by the decoder while traversing a value of type *T* is therefore bounded by `max(largest declared primitive in T, transport frame budget)`, independent of the value's size. A value containing a `Stream`, a long `Array`, or a long `String` can be processed end-to-end by a consumer with only that bounded working memory, by handling each piece of the value as the decoder produces it.
+The encoding above is sequential — byte by byte for byte-aligned data, bit by bit within an active bit byte — and the decoder advances through the input cursor by cursor without ever needing to look ahead beyond the bounded primitive currently being read. Memory consumed by the decoder while traversing a value of type *T* is therefore bounded by `max(largest declared primitive in T, transport frame budget)`, independent of the value's size. A value containing a long `Array` or a long `String` can be processed end-to-end by a consumer with only that bounded working memory, by handling each piece of the value as the decoder produces it.
 
-How a decoder presents these pieces to its caller — events, callbacks, an iterator, push or pull — is an implementation choice, not pinned by the protocol. In particular, runs of consecutive bytes within an `Array` or `Stream` whose element type is a 1-byte primitive (`UnsignedInteger(1)`, `SignedInteger(1)`, `VariableLengthInteger(1)`) are expected to be delivered in batches rather than one element at a time; this is the only practical way to relay bulk byte runs at line rate, but it has no effect on the wire form.
+How a decoder presents these pieces to its caller — events, callbacks, an iterator, push or pull — is an implementation choice, not pinned by the protocol. In particular, runs of consecutive bytes within an `Array` whose element type is a 1-byte primitive (`UnsignedInteger(1)`, `SignedInteger(1)`, `VariableLengthInteger(1)`) are expected to be delivered in batches rather than one element at a time; this is the only practical way to relay bulk byte runs at line rate, but it has no effect on the wire form.
 
 ## Type Membership
 
 When a transformation produces a value and delivers it into a typed slot — a cluster member's value, a built-in's parameter, a field of a struct under construction — the implementation must decide whether the value belongs to that slot's type. This section defines that relation.
 
-Membership is a purely value-level decision: given a value *v* and a type *T*, answer yes or no. No reasoning relates one type to another; there is no implication algebra, no subtyping relation, no variance. Each decision is a local walk of the value driven by the shape of the type, structurally analogous to decoding.
+Membership is a purely value-level decision: given a value *v* and a type *T*, answer yes or no. It does not relate one type to another; whether one type can be used where another is expected is a separate question, answered by *Assignability* below. Each decision is a local walk of the value driven by the shape of the type, structurally analogous to decoding.
 
 ### Per-Type Rules
 
@@ -407,8 +462,6 @@ Membership is a purely value-level decision: given a value *v* and a type *T*, a
 
 **Set(T)** — *v* is a member iff every element is a member of *T* (with *T* required to be a sum of bare-identifier constructors) and elements are pairwise distinct.
 
-**Stream(T)** — each element produced or consumed through the stream is a member iff it is a member of *T*. A stream has no terminal state, so there is no membership decision over the stream as a whole.
-
 ### Constraint Evaluation
 
 These rules describe membership semantics; an implementation's job is to enforce them, not necessarily to interpret a `Constraint` value at runtime. Since `Constraint` is parameter-only (see *Parameter-Only Types*), the admin compiler typically lowers any required check into bytecode emitted by the transformation compiler — devices do not receive `Constraint` values and do not interpret them at runtime.
@@ -425,6 +478,35 @@ A `Constraint` is evaluated against a candidate value by structural recursion:
 * `Not(inner)` — satisfied iff `inner` is not.
 
 Any new `Constraint` form added later must come with an evaluation rule, or the membership algorithm cannot accept it.
+
+## Assignability
+
+Before two devices are connected, the admin tool must decide whether the values one side sends may be used by the other. They may if the sending type is **assignable** to the receiving type. This is evaluated only in the admin tool; devices never compare types.
+
+First, all aliases are replaced by what they stand for. A sending type *S* is then assignable to a receiving type *R* iff both are the same instantiation of the same type, except that the constraints of *S* may be narrower than those of *R*. In detail:
+
+* **Same type.** Both are the same built-in type, or both are type definitions with the same name and the same content: the same parameters, constructors and fields, with the same names in the same order. The content matters because two devices may define different types under the same name. Each field type of *S* must be assignable to the corresponding field type of *R*.
+* **Same arguments.** The arguments for each parameter must match. Defaults count as if they had been written out.
+  * A number or a string must be equal.
+  * A `Type` argument of *S* must be assignable to that of *R*.
+  * A `Constraint` argument of *R* must admit every value that the one of *S* admits.
+* **Same array encoding.** Either both arrays have a fixed length or neither has, since only a variable length is written on the wire.
+
+Constraints are compared by the values they admit, not by how they are written: `Range(min = 0, max = 100)` and `Intersection(MinInclusive(0), MaxInclusive(100))` are the same. Every `Constraint` form describes a set for which this can be decided exactly.
+
+| *S* | *R* | Assignable |
+|---|---|---|
+| `UnsignedInteger(1, Range(0, 50))` | `UnsignedInteger(1, Range(0, 100))` | Yes |
+| `UnsignedInteger(1, Range(0, 100))` | `UnsignedInteger(1, Range(0, 50))` | No, 51 to 100 are not admitted |
+| `UnsignedInteger(1, Range(0, 100))` | `UnsignedInteger(1, Intersection(Range(0, 100), Not(Values([50]))))` | No, 50 is not admitted |
+| `UnsignedInteger(1)` | `UnsignedInteger(2)` | No, the sizes differ |
+| `Measurement("V", Double)` | `Measurement("°C", Double)` | No, the units differ |
+| `Array(Byte, MaxInclusive(64))` | `Array(Byte, MaxInclusive(128))` | Yes |
+| `Array(Byte, 16)` | `Array(Byte, MaxInclusive(16))` | No, only the second writes a count |
+
+If values travel in both directions, each direction must be assignable. If each side also uses one type for both directions, as in a shared state, the constraints on both sides therefore have to admit the same values.
+
+Where a type is not assignable, a transformation is needed. An administrative application may recognise common cases, such as a differently spelled or convertible unit, and suggest a suitable transformation to the user.
 
 ## Transformation Language
 
@@ -451,12 +533,12 @@ the transformation: the new accumulator and the per-member output map. Entry poi
 
 The language admits:
 
-* Primitive literals and structured-value constructors (struct, union, array, set, stream).
+* Primitive literals and structured-value constructors (struct, union, array, set).
 * Named bindings (`let x = expr in expr`).
 * Function definitions and applications, generic over types.
 * Field projection on structured types (`v.f` for struct fields, `v as C` for union cases).
 * Conditionals (`if cond then a else b`) and exhaustive match on union constructors.
-* A standard library of stream-valued operations (see *Streamability Classification* below).
+* A standard library of array operations (see *Streamability Classification* below).
 
 What it does not admit:
 
@@ -468,16 +550,15 @@ What it does not admit:
 
 The exact concrete syntax is not yet fixed (TODO), but the semantics described here pin down the design space.
 
-### Streams
+### Incremental Evaluation
 
-`Stream(T)` is a first-class type in the source language as it is in the type system. Every transformation works,
-ultimately, by consuming `input` step by step (as the decoder advances through it) and constructing `outputs`
-step by step (which the encoder serializes as it advances). Stream-valued expressions name stages of the
+Every transformation works, ultimately, by consuming `input` step by step (as the decoder advances through it) and
+constructing `outputs` step by step (which the encoder serializes as it advances). Expressions name stages of the
 dataflow; the compiler fuses them into a single structural traversal that walks the input and the output type
-trees in lockstep.
+trees in lockstep. An array may therefore be much larger than the memory of the device. An expression that can be
+evaluated in this way is called *streamable*.
 
-A finite value (a struct, a primitive) can be treated as a degenerate stream: its structural traversal is a
-complete walk of its shape. The streamability rules below apply uniformly.
+The input is always a single, finite value. A feed, such as a log, delivers each of its items as a separate input.
 
 ### Streamability Classification
 
@@ -493,9 +574,9 @@ to realise them by composition are rejected at compile time.
 * **Predicated pointwise** — zero or one output per input: `filter(s, p)`, `takeWhile(s, p)`. Lowering: per input
   element, evaluate the predicate; emit if true. Frame contribution: none.
 
-* **Folded** — consume the whole stream, produce one value: `fold(s, f, z)`, `sum(s)`, `count(s)`, `max(s)`,
+* **Folded** — consume the whole array, produce one value: `fold(s, f, z)`, `sum(s)`, `count(s)`, `max(s)`,
   `min(s)`, `any(s, p)`, `all(s, p)`. Lowering: maintain an accumulator in the enclosing aggregate's frame;
-  update on each input element; on end-of-input the accumulator is the result, ready to be emitted or fed
+  update on each input element; at the end of the array the accumulator is the result, ready to be emitted or fed
   downstream. Frame contribution: one slot of the accumulator's type, in the frame of the aggregate being folded.
 
 * **Field projection** — select a sub-tree of a structured value: struct-field access (`v.f`), union case
@@ -511,8 +592,14 @@ to realise them by composition are rejected at compile time.
   Frame contribution: one counter slot, or *n* element slots, in the enclosing frame.
 
 Operations explicitly excluded because they have no streamable lowering: `reverse`, `sort` over arbitrary input,
-last-element extraction without bound, `zip` over two streams unless one is statically bounded and small,
+last-element extraction without bound, `zip` over two arrays unless one is small enough to be held in memory,
 arbitrary indexing, second-pass scans. Their absence is the discipline that keeps every program one-pass.
+
+**Length of output arrays.** The number of items is written before the items, so it must be known before the first item of an
+output array is written. With `map`, `take`, `drop` and `chunkBy` it follows from the length of the input array. With `filter`,
+`takeWhile`, or a `concat` whose second array comes later in the input, it does not. The result of such an
+expression can be folded without restrictions, but it can fill an output array only if the compiler can hold
+the whole result in memory.
 
 A composition of streamable operations is streamable. Its memory cost is computed structurally from the input
 type and the expression — see *Structural Alignment* below.
@@ -525,13 +612,13 @@ the input type, with bounded look-ahead only. The look-ahead is exactly the run 
 Modalities* in `README.md`.
 
 The stack mirrors the input type's structural tree. As the decoder enters an aggregate sub-element (a struct, a
-union variant, an array / set / stream item), the bytecode pushes a frame for that sub-element; on leaving, it
+union variant, an array / set item), the bytecode pushes a frame for that sub-element; on leaving, it
 pops. A frame for sub-type *T* under expression *E* holds the bounded compiler-managed memory needed to keep the
 output schedule fed while the input is inside *T*:
 
 * **Captures** — values of input scalars (and bounded sub-aggregates) seen earlier in this frame whose value the
   output references at a structurally later position.
-* **Fold accumulators** — slots for any fold operation consuming a stream or array under this frame.
+* **Fold accumulators** — slots for any fold operation consuming an array under this frame.
 * **Discriminator** — for a union's variant frame, the constructor tag.
 
 The frame's size, written `frame(T, E)`, is computed structurally:
@@ -544,8 +631,8 @@ frame(Struct fs, E)     = sum of capture slots for fields whose value is read by
 frame(Union cs, E)      = 1 byte discriminator
                         + max(frame(c.T, E_c) for c ∈ cs)
 frame(Array T', E)      = any fold-accumulator slot for the array, if folded
+                        + size of the result, if it has to be held (see "Length of output arrays")
                         + frame(T', E')                            -- one item active at a time
-frame(Stream T', E)     = same as Array
 ```
 
 The total stack budget is `frame(T_in, E)` evaluated at the input type's root for the transformation expression
@@ -557,13 +644,12 @@ bounded captures only:
 
 * **Bounded reordering allowed.** Output positions may be filled by input scalars (or bounded sub-aggregates)
   declared earlier in the input than the output position, by adding capture slots to the appropriate frames.
-* **Stream reordering forbidden.** A stream-typed output position must be filled by a stream-typed input
-  sub-element the bytecode is currently traversing under the active frame. The output schedule cannot "skip
-  past" a stream to reach material that comes after it, because a stream may be unbounded and capturing it
-  would require unbounded memory.
-* **Folds bridge the gap.** A fold over a stream produces a bounded value that may be placed anywhere
-  structurally later than the stream itself; the fold accumulator lives in the frame and is consumed after the
-  stream has been fully walked.
+* **Reordering large arrays forbidden.** An output array must be filled by an input array the bytecode is currently
+  traversing under the active frame, unless it is small enough to be captured. The output schedule cannot "skip
+  past" a large array to reach material that comes after it, because the array would have to be held in memory.
+* **Folds bridge the gap.** A fold over an array produces a bounded value that may be placed anywhere
+  structurally later than the array itself; the fold accumulator lives in the frame and is consumed after the
+  array has been fully walked.
 
 A program that violates structural streamability is rejected at compile time with a precise diagnostic naming the
 output position whose dependency is unsatisfiable, the input position whose data would have had to be buffered or
@@ -595,7 +681,7 @@ The compiler in the admin tool, given a cluster declaration and a member's trans
 
 * Type-checks the expression against the bindings (`input : member.inputType`, `acc : accType`) and against the
   return type `{ acc: accType, outputs: ClusterOutputs }`.
-* Verifies streamability of every operation on stream- and aggregate-typed sub-expressions by per-operation
+* Verifies streamability of every operation on aggregate-typed sub-expressions by per-operation
   classification against the table in *Streamability Classification*.
 * Verifies *Structural Alignment* (see above): the joint walk of input and output type trees is satisfiable
   under bounded captures only.
@@ -666,6 +752,9 @@ CompiledTransformation {
     code:       Array(Instruction)
 }
 ```
+
+The arrays state no maximum here because the device sets it: a program is delivered as a byte array whose maximum size the
+device declares (see *Virtual Modalities* in `README.md`), and that limits everything inside it.
 
 A device parses `memory` first and decides whether it can accept the program before allocating buffers; only then does it load
 the rest. `layout` declares the typed layout of memory; `accBytes` is the number of leading bytes of memory that persist
@@ -777,7 +866,6 @@ Instruction = ConstI    { value: SignedInteger(8) }
            |  ReadConstructor
            |  ReadStartContainer { kind:  ContainerKind }
            |  ReadEndContainer   { kind:  ContainerKind }
-           |  ReadStartStream
            |  ReadStartItem | ReadEndItem
            |  TryReadItem
            |  ReadScalar         { kind:  ScalarType }
@@ -789,7 +877,6 @@ Instruction = ConstI    { value: SignedInteger(8) }
            |  EmitConstructor    { index: VariableLengthInteger(2) }
            |  EmitStartContainer { kind:  ContainerKind }
            |  EmitEndContainer   { kind:  ContainerKind }
-           |  EmitStartStream
            |  EmitStartItem | EmitEndItem
            |  EmitScalar         { kind:  ScalarType }
            |  EmitChunk          { slot:  VariableLengthInteger(2),
@@ -832,16 +919,16 @@ Behaviour by group:
   instructions in a sequence that matches the declaration order of the input type, so the decoder and bytecode walk the
   type tree in lockstep.
 
-  Structural reads (`ReadStartField`, `ReadEndField`, `ReadStartContainer`, `ReadEndContainer`, `ReadStartStream`,
+  Structural reads (`ReadStartField`, `ReadEndField`, `ReadStartContainer`, `ReadEndContainer`,
   `ReadStartItem`, `ReadEndItem`) consume the corresponding boundary event. The indexed forms (`ReadStartField`,
   `ReadEndField`) carry the field index for compile-time alignment with the input type; mismatch is a compile-time error.
 
   `ReadConstructor` consumes the discriminator event of a multi-constructor type and pushes the discriminator value (a
   zero-based integer index) onto the operand stack — typically followed by `JmpTable` to dispatch on the variant.
 
-  `TryReadItem` is the iteration primitive for arrays, sets, and streams. It peeks at the next event: if it is
-  `OnStartItem`, the event is consumed and 1 is pushed; if it is `OnEndContainer` (for finite containers) or
-  end-of-input within a stream, the event/condition is consumed and 0 is pushed. The bytecode uses `JmpIfZero` to
+  `TryReadItem` is the iteration primitive for arrays and sets. It peeks at the next event: if it is
+  `OnStartItem`, the event is consumed and 1 is pushed; if it is `OnEndContainer`, the event is consumed and
+  0 is pushed. The bytecode uses `JmpIfZero` to
   exit the loop.
 
   `ReadScalar { kind }` consumes a `Scalar` event, widens to 64 bits per `kind`, and pushes. `ReadChunk { slot, count }`
@@ -850,13 +937,13 @@ Behaviour by group:
 
 * **Event output.** Each `Emit*` instruction produces one output event. If the output buffer cannot hold the event, the VM
   suspends and resumes when the encoder has drained enough room. Structural events (`EmitStartField`, `EmitEndField`,
-  `EmitConstructor`, `EmitStartContainer`, `EmitEndContainer`, `EmitStartStream`, `EmitStartItem`, `EmitEndItem`) carry
+  `EmitConstructor`, `EmitStartContainer`, `EmitEndContainer`, `EmitStartItem`, `EmitEndItem`) carry
   their own descriptor. `EmitScalar { kind }` pops one operand and emits a `Scalar` event of width `kind`. `EmitChunk` emits
   raw bytes from a frame slot region.
 
 ### Worked Example
 
-The transformation `acc + sum(input.values)` over `input: { tag: Byte, values: Stream(Double) }`, `accType: Double`, output
+The transformation `acc + sum(input.values)` over `input: { tag: Byte, values: Array(Double, size = MaxInclusive(100)) }`, `accType: Double`, output
 `{ sum: Option(Double) }` compiles to:
 
 ```
@@ -877,15 +964,15 @@ code:
     Drop
     ReadEndField 0
 
-    -- Enter the values stream; init total = 0.
+    -- Enter the values array; init total = 0.
     ReadStartField 1
-    ReadStartStream
+    ReadStartContainer ArrayKind
     ConstF 0.0
     StoreSlot 1
 
-    -- Accumulate items until the stream ends.
+    -- Accumulate items until the array ends.
 loop:
-    TryReadItem                        -- 1 if next item, 0 if stream ended
+    TryReadItem                        -- 1 if next item, 0 if array ended
     JmpIfZero done
     ReadScalar F64
     AddToSlotF 1                       -- total += value

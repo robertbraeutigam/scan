@@ -74,7 +74,7 @@ The PSK-as-role authorization model is unique and elegant -- it avoids ACLs (OPC
 
 | Protocol | Transport | Max Message | Fragmentation | Multiplexing | Streaming |
 |----------|-----------|-------------|---------------|--------------|-----------|
-| **SCAN** | TCP/IP + UDP multicast | **Unlimited** (chunked, 1200 B per frame) | Built-in (chunk-based, per-chunk encrypted) | Yes (multiple logical connections per TCP) | **Yes** (native) |
+| **SCAN** | TCP/IP + UDP multicast | **Unlimited** (chunked, 1200 B per frame) | Built-in (chunk-based, per-chunk encrypted) | Yes (multiple logical connections per TCP) | Feeds of separate items; no continuous video |
 | MQTT | TCP | 256 MB | **No** | No | No |
 | CoAP | UDP (+ TCP ext.) | ~1 KB (UDP) | Block-wise transfer (finite) | Token-based | No |
 | LwM2M | CoAP transports | ~1 KB (UDP) | Inherited from CoAP | Limited | No |
@@ -89,17 +89,17 @@ The PSK-as-role authorization model is unique and elegant -- it avoids ACLs (OPC
 
 SCAN's transport layer is well-designed. The chunk-based fragmentation with per-chunk encryption and validation is superior to MQTT (no fragmentation), CoAP (finite block transfers only), and most radio protocols (tiny frames). The multiplexing of multiple logical connections over a single TCP connection is comparable to AMQP's session/link model.
 
-True native streaming (potentially infinite messages) is a capability only SCAN and DDS offer. This matters for video surveillance (marine, building security), continuous sensor data (automotive), and firmware transfers.
+SCAN has no endless messages. A continuous feed, such as logs, radar sweeps or fast sensor data, is sent as separate items, similar to the samples of DDS. Large finite content, such as firmware, is a single message that is processed piece by piece. Continuous video and audio whose parts depend on earlier ones are not carried by SCAN; it can only describe where to find them, similar to Matter, which uses WebRTC for cameras. Independent pictures, such as motion JPEG, can be sent as items.
 
-NMEA 2000's 250 kbit/s CAN bus with 8-byte frames is the most constrained transport in this comparison. It is adequate for periodic sensor readings (GPS, wind, depth, engine parameters) but completely unsuitable for radar, sonar, cameras, or any data-intensive application. All major marine electronics manufacturers run proprietary Ethernet networks alongside NMEA 2000 for high-bandwidth data. SCAN over TCP/IP eliminates this split by handling both sensor data and streaming on a single protocol.
+NMEA 2000's 250 kbit/s CAN bus with 8-byte frames is the most constrained transport in this comparison. It is adequate for periodic sensor readings (GPS, wind, depth, engine parameters) but completely unsuitable for radar, sonar, cameras, or any data-intensive application. All major marine electronics manufacturers run proprietary Ethernet networks alongside NMEA 2000 for high-bandwidth data. SCAN over TCP/IP reduces this split: sensor data, radar, sonar, pictures and large files use a single protocol, and continuous video can use the same network, although outside SCAN.
 
-The message mixing capability (interjecting urgent messages during a long stream) is unique to SCAN and addresses a real problem that no other protocol solves at the transport layer.
+The message mixing capability (interjecting urgent messages during a large transfer) is unique to SCAN and addresses a real problem that no other protocol solves at the transport layer.
 
 ## 4. Data Model & Type System
 
 | Protocol | Model | Self-Describing? | Type System | Dynamic Adaptation |
 |----------|-------|------------------|-------------|--------------------|
-| **SCAN** | Modalities (input/output typed) | **Yes** (via `scan.modalities`) | Custom (structs, unions, arrays, streams, constraints, transforms) | **Virtual modalities + transformation language** |
+| **SCAN** | Modalities (input/output typed) | **Yes** (via `scan.modalities`) | Custom (structs, unions, arrays, constraints, transforms) | **Virtual modalities + transformation language** |
 | MQTT | None (opaque bytes) | No | None | No |
 | CoAP | REST resources | Partial (CoRE Link Format) | None (media types only) | No |
 | LwM2M | Object/Instance/Resource tree | Yes (numeric IDs) | Fixed (8 primitive types) | No |
@@ -185,7 +185,7 @@ No other surveyed protocol specifies this combination. Z-Wave association groups
 
 | Protocol | Firmware Update | Health Monitoring | Logging | Backup/Restore | Provisioning |
 |----------|----------------|-------------------|---------|----------------|-------------|
-| **SCAN** | `scan.firmware` (mandatory) | `scan.health` (mandatory, comprehensive) | `scan.logs` (mandatory, severity-keyed streaming) | `scan.backup` (mandatory, encrypted) | Factory QR + Soft-AP/BLE bring-up + `scan.enroll` |
+| **SCAN** | `scan.firmware` (mandatory) | `scan.health` (mandatory, comprehensive) | `scan.logs` (mandatory, severity-keyed feed) | `scan.backup` (mandatory, encrypted) | Factory QR + Soft-AP/BLE bring-up + `scan.enroll` |
 | MQTT | Platform-specific | LWT + custom | Custom | None | Platform-specific |
 | CoAP | Not defined | Not defined | Not defined | Not defined | Not defined |
 | LwM2M | Object 5 (PUSH/PULL) | Device Object 3 | Not standard | Not standard | Bootstrap server (4 modes) |
@@ -302,7 +302,7 @@ It is completely insufficient for:
 - Video streaming
 - Large firmware images
 
-Every major manufacturer (Garmin, Furuno, Raymarine, Simrad) runs proprietary Ethernet networks alongside NMEA 2000 for high-bandwidth data. This means modern marine installations use at least two incompatible networks. SCAN over TCP/IP can carry all of these on a single protocol.
+Every major manufacturer (Garmin, Furuno, Raymarine, Simrad) runs proprietary Ethernet networks alongside NMEA 2000 for high-bandwidth data. This means modern marine installations use at least two incompatible networks. SCAN over TCP/IP can carry all of these on a single protocol, except for continuous video, which can share the same network but runs outside SCAN.
 
 ### The openness problem
 
@@ -360,6 +360,6 @@ This mirrors the current industry trajectory: NMEA OneNet (IPv6/Ethernet) is bei
 
 - **Home automation**: Matter is the direct competitor. SCAN wins on simplicity and DIY-friendliness; Matter wins on ecosystem and industry backing.
 - **Building automation**: KNX is the incumbent. SCAN wins on security, self-description, and tooling independence; KNX wins on decades of proven reliability.
-- **Marine**: NMEA 2000 is the dominant incumbent. SCAN wins on security (NMEA 2000 has none), bandwidth (250 kbit/s vs. unlimited), streaming (cameras, radar), device management, self-description, network flexibility, and openness (free vs. proprietary spec). NMEA 2000 wins on ecosystem (virtually every marine device supports it), physical robustness (CAN bus in electrically noisy environments), deterministic real-time delivery (CAN arbitration), and extreme simplicity for basic sensors. The practical path is likely coexistence: SCAN for IP-connected devices (displays, cameras, complex sensors, remote access) with a SCAN-to-NMEA 2000 gateway for legacy equipment -- similar to how Signal K bridges NMEA 2000 today. The emerging NMEA OneNet (IPv6/Ethernet) addresses some of NMEA 2000's bandwidth limitations but retains the proprietary, fee-gated model and still has no security.
-- **Automotive**: No dominant IP-based protocol exists. CAN bus (which NMEA 2000 is based on) dominates low-level vehicle networking but shares the same security and bandwidth limitations. SCAN's design (peer-to-peer, resilient, streaming-capable) is well-suited. DDS is used in autonomous vehicles but is too heavy and lacks device management.
+- **Marine**: NMEA 2000 is the dominant incumbent. SCAN wins on security (NMEA 2000 has none), bandwidth (250 kbit/s vs. unlimited), large data (radar, sonar, pictures), device management, self-description, network flexibility, and openness (free vs. proprietary spec). NMEA 2000 wins on ecosystem (virtually every marine device supports it), physical robustness (CAN bus in electrically noisy environments), deterministic real-time delivery (CAN arbitration), and extreme simplicity for basic sensors. The practical path is likely coexistence: SCAN for IP-connected devices (displays, cameras, complex sensors, remote access) with a SCAN-to-NMEA 2000 gateway for legacy equipment -- similar to how Signal K bridges NMEA 2000 today. The emerging NMEA OneNet (IPv6/Ethernet) addresses some of NMEA 2000's bandwidth limitations but retains the proprietary, fee-gated model and still has no security.
+- **Automotive**: No dominant IP-based protocol exists. CAN bus (which NMEA 2000 is based on) dominates low-level vehicle networking but shares the same security and bandwidth limitations. SCAN's design (peer-to-peer, resilient, suitable for large data) is well-suited. DDS is used in autonomous vehicles but is too heavy and lacks device management.
 - **Industrial**: OPC UA dominates. SCAN would need companion-spec-level data models to compete, which is outside its current scope.
