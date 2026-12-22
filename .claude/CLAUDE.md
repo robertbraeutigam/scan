@@ -8,6 +8,7 @@ The repository contains the SCAN protocol specification in Markdown plus an acti
 
 Specification documents:
 
+- `REQUIREMENTS.md` — what SCAN must achieve, in order of priority, plus the accepted trade-offs. Short; read it before any design work.
 - `README.md` — the SCAN protocol specification (the main document).
 - `TYPES.md` — the SCAN Type System specification (separate, stand-alone type/transform language used by the protocol).
 - `COMPARISON.md` — reference comparison against existing IoT protocols (MQTT, CoAP, Matter, NMEA 2000, DDS, etc.). Useful for design-rationale questions.
@@ -43,6 +44,7 @@ The type system is intentionally minimal and uniform: aggregates are just built-
 
 ## Working on the Spec
 
+- Check every design proposal or decision against `REQUIREMENTS.md` before recommending it, and cite the codes it breaks (e.g. `HEAL-1`). A broken requirement means changing the design, or asking the user whether to list it under *Accepted trade-offs* or change the requirement. Never leave it unmentioned.
 - Both `README.md` and `TYPES.md` are marked *Draft Version*; inconsistencies are expected. When you spot one, flag it rather than silently "fixing" one side.
 - Protocol structures are written in the TYPES.md syntax inside fenced code blocks. When editing a message/modality, keep that syntax consistent (`Struct(...)`, `Union(...)`, `DynamicArray(...)`, `Optional(...)`, `VariableLengthInteger(n)`, etc.) and keep field names in `camelCase` as the existing spec does.
 - Modality declarations follow a fixed shape (`id`, `priority`, `keyType`, `outputType`, `inputType`); preserve that shape and the `scan.*` id convention when adding or modifying modalities.
