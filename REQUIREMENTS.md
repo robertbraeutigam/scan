@@ -11,6 +11,8 @@ This document is what a design decision is checked against, much like a unit tes
 2. Go through the table below, and open a section only if the decision touches it.
 3. If a requirement is broken, do one of three things: change the design, list the case under
    [Accepted trade-offs](#accepted-trade-offs), or change the requirement.
+4. If the solution costs more than the problem justifies (COST-1), look for a cheaper one that still meets the other
+   requirements.
 
 | Code | SCAN is | Meaning |
 |---|---|---|
@@ -23,10 +25,14 @@ This document is what a design decision is checked against, much like a unit tes
 | **SMALL** | small | It runs on cheap microcontrollers |
 | **EASY** | easy | An ordinary person can set it up and find out what is wrong |
 | **FAST** | fast | The newest value arrives as soon as possible, without wasted traffic |
+| **COST** | proportionate | Nothing costs more than it is worth |
 
 **Everything under DO must be possible. The rest is in order of priority:** if two requirements pull in
 different directions, the higher one wins. A decision may go against the order, but only if it is listed
 as an exception.
+
+**COST is outside this order.** It is never a reason to break another requirement, but a reason to look for a better
+solution.
 
 *(proposed)* marks a requirement that the other documents do not state.
 
@@ -137,6 +143,16 @@ In homes, buildings, vehicles and boats:
 - **FAST-6** In normal operation, when network and receiver keep up, values are simply sent, and nothing but
   TCP controls the flow. Extra messages are allowed only once a receiver can not keep up.
   *Rules out: acknowledgements, asking before sending, waiting for permission to continue.*
+
+## COST: in proportion
+
+- **COST-1** What a solution costs is in proportion to the problem it solves. The cost is complexity, traffic, memory and
+  computation. The size of the problem is how often it occurs, and how much harm it does.
+  *Rules out: extra bytes in every message, or a mechanism of its own, for something that almost never happens.*
+
+A rare problem still has to be solved. If the solution is out of proportion, the design is not finished, and the search
+continues until a proportionate one is found. Ideally a rare case costs nothing until it occurs. FAST-6 applies the same idea
+to flow control.
 
 ## Accepted trade-offs
 

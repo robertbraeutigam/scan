@@ -179,11 +179,13 @@ depends on. These are the most load-bearing items in this document.
   restarting device reinitialises to `(counter = 0, writer = self)` with its configured default,
   and peers echo back a later pair. Result: `seenCounter` jumps forward, so the device's default
   is ordered *behind* a write whose value no participant holds. Ordering recovers; the value does
-  not.
+  not. *(Partly covered by the proposal at the end of this section.)*
 
 - [ ] **New values may be ignored after a restart.** A restarted device begins with `counter = 0`. A subscriber that remembers a higher
   counter discards its values until the device has learned that counter. For a sensor this passes quickly, but for a log it
   affects the first entries after the restart, which are often the most interesting ones.
+  It does not always pass quickly: if a door was closed while its contact had no power, the group keeps "open" until the door moves again (HEAL-2).
+  The proposal at the end of this section covers this, but not the lost log entries.
 
 - [x] **"Authoritative for its own outputs" contradicts `scan.vmods`.** The Modalities Layer
   overview requires every device to keep a reproducible snapshot of each modality's current output
@@ -269,6 +271,72 @@ depends on. These are the most load-bearing items in this document.
   contains no `Stream` and is unbounded. The needed constraint is stronger than the stated one.
 
   Resolved: there are no unbounded arrays or strings any more, so a type without a `Stream` is bounded.
+
+### Proposal: the identity of a write
+
+**Proposed, not agreed yet. There are still open questions, and nothing of this is in the specification.**
+
+Last-writer-wins only leads to agreement if a `counter` and `writer` stand for exactly one value. This is currently not the case:
+
+| Cause | Example |
+|---|---|
+| Two instances of one device write before they learn of each other | Two buttons of one panel both write `(6, panel)`, one "on" and one "off". Each lamp keeps what arrives first |
+| An instance uses a number again after a restart | A button wrote "on" as `(1, panel)`, restarts, and writes "off" as `(1, panel)` before the lamp is connected again. Each ignores the other |
+
+A restart also breaks the order without any collision. A door contact reported "open" with 5, and the door is closed while it has no power. It then reports "closed" with 1, the
+group sends back "open" with 5, and by the current rules the contact takes this over.
+
+**Idea.** The counter represents changes, and a restart breaks its order. One thing is certain, however: whatever an instance wrote before its restart is older than what it has
+written since. If an instance sees *itself* as the writer, it can therefore decide objectively that a value is obsolete. The device alone is not enough for this. Of two knobs
+on one panel that control the same lamp, one would mistake every change of the other for its own old value.
+
+The `writer` therefore also names the instance, with a number that the device chooses and keeps across restarts. It is still omitted if an instance sends its own value, so this usually
+costs one byte, and only where the 32-byte address is sent anyway:
+
+```
+Writer { peer: PeerAddress, instance: VariableLengthInteger(2) }
+```
+
+**Rules.**
+
+1. **Order.** Writes are ordered by `counter`, then `peer`, then `instance`.
+2. **Start.** 0 is only a default, and gives way to everything. If an instance has a value of its own at startup, such as the position of a switch, this is its first write, with 1.
+   It does not wait for the group, because it can not know whether anyone will answer.
+3. **Own old value.** If an instance has written since its restart, and receives a different value with itself as the `writer` and a `counter` that is not lower than any it has used since
+   then, that value is from before the restart. It writes its current value again as a new local write.
+4. **Same identity, different value.** Any device that receives a value with the `counter` and `writer` of its current value, but a different content, writes its current value again as a
+   new local write. This is only left for the case that an instance reaches the same number again after a restart, and the old value does not get back to it.
+5. **Changed values.** A device that changes a value it receives, for example from 37 to 35, sends the result as its own write. Otherwise both have the same identity, and rule 4 never ends.
+6. **`Counter` has an optional `writer`.** Otherwise rule 3 does not work for instances with the input type `Nothing`, which only receive a `Counter`.
+
+**After a restart:**
+
+| Situation | The group sends back | Result |
+|---|---|---|
+| Latching switch S2 is off | on, 5, written by S1 | S2 follows, its position does not matter |
+| S1 is on, as before | on, 5, written by S1 | Nothing to do |
+| S1 was flipped to off without power | on, 5, written by S1 | S1 writes off with 6 |
+| Door was closed while the contact had no power | open, 5, written by the contact | The contact writes closed with 6 |
+| Lamp or push button, which only has a default | on, 5, written by anyone | It takes over "on" |
+| New group | Only defaults, with 0 | The value with 1 wins immediately |
+| Everything restarted, S1 is on and S2 off | Both have 1 | The higher address wins, and all agree |
+
+**Known limits:**
+
+- If S2 is flipped without power, but S1 wrote last, the change is lost. The group still agrees.
+- Two parallel vmods that convert the same values differently trigger rule 4 endlessly (HEAL-4). The admin tool knows the wiring, and has to reject this.
+- If the types differ per direction, such as in `scan.firmware`, the values can not be compared. A collision then remains until the next write.
+
+**Considered and dropped:**
+
+| Alternative | Reason |
+|---|---|
+| A random tag in every `counter` and `writer` pair | Out of proportion for something this rare (COST-1) |
+| One `counter` for all instances of a device | Does not help after a restart, and gaps in a feed no longer mean lost items |
+| Skip numbers that another instance of the device currently holds | Does not help after a restart, and is not needed if the `writer` names the instance |
+| On a collision, the greater value wins | Conversions produce different values with the same identity: 69 °F becomes 21 °C, and then 70 °F |
+| On a collision, the writer accepts the value it receives | Others may still hold different values, so the group does not converge |
+| A sensor always insists on what it measures | Two latching switches in one group may be in different positions, and would overwrite each other endlessly |
 
 ---
 
@@ -895,7 +963,7 @@ such video does not work through a SCAN gateway.
 - [x] **Simultaneous changes.** They need no special rule, see "Consequences" above.
 - [ ] **Combined values with a new counter.** The rule above is only a sketch:
   * A restarted host no longer knows the counter it used, so its outputs may be ignored (see also §3). *Proposed:* a device that learns of a higher
-    counter with itself as `writer` writes its current value again above it.
+    counter with itself as `writer` writes its current value again above it. This is now rule 3 of the proposal at the end of §3.
   * A circle that contains such an output may never settle. *Proposed:* the admin tool rejects it, since it knows the wiring. Until then this breaks
     HEAL-4, which rules out writing to a shared state because that state changed.
 - [ ] **How does the host know which values an output was computed from?** Everything about `counter` and `writer` depends on this, but the function computes all outputs
@@ -914,8 +982,7 @@ such video does not work through a SCAN gateway.
 - [ ] **Two different values can have the same `counter` and `writer`.** Every instance counts on its own, but the `writer` is the whole device. If two instances of one device are in the same group, and both
   are written before they learn of each other, both writes may be, for example, 6 by the same device. The others then keep whichever arrives first, and the group does not agree in the end (HEAL-1). Two
   buttons of one panel that are wired to the same lamp already have this problem. Local wires, and hosts that write to several members, make it more likely.
-  *Proposed:* a device uses a single `counter` for all its instances, so that it never uses a number twice. A gap in the `counter` of a feed would then no longer mean that
-  items were lost, which *Feeds* and `scan.messages` rely on today.
+  The same happens after a restart, if an instance reaches a number again that it had already used before. See "Proposal: the identity of a write" at the end of §3.
 - [ ] **Does `Counter` break FAST-6?** It allows extra messages "only once a receiver can not keep up". The host of a vmod sends a `Counter` in normal operation, for example to the
   master each time one of its lamps is switched individually. It does not control the flow, and nobody waits for it. *Proposed:* limit FAST-6 to messages that control the flow. Otherwise it has to
   be listed under *Accepted trade-offs*.
