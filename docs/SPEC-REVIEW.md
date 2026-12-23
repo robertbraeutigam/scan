@@ -161,8 +161,10 @@ depends on. These are the most load-bearing items in this document.
   `Unit`. `README.md:1080` describes `Nothing` as encoding to zero value bytes — which is exactly
   `Unit`. Pick one.
 
-- [ ] **`Optional` vs `Option`.** `README.md:2083` and `TYPES.md:602` both write
+- [x] **`Optional` vs `Option`.** `README.md:2083` and `TYPES.md:602` both write
   `Optional(member.outputType)`; the library type is `Option` (`TYPES.md:262`).
+
+  Resolved: both places are gone, because outputs are no longer optional (§9.4).
 
 - [ ] **`Log` has no timestamp.** `README.md:1795` — `Log { severity, message }`. A log stream that
   cannot be ordered in time is of limited use, and `TYPES.md:33`'s own illustrative `LogLine`
@@ -183,13 +185,16 @@ depends on. These are the most load-bearing items in this document.
   counter discards its values until the device has learned that counter. For a sensor this passes quickly, but for a log it
   affects the first entries after the restart, which are often the most interesting ones.
 
-- [ ] **"Authoritative for its own outputs" contradicts `scan.vmods`.** The Modalities Layer
+- [x] **"Authoritative for its own outputs" contradicts `scan.vmods`.** The Modalities Layer
   overview requires every device to keep a reproducible snapshot of each modality's current output
   so it can answer any `Subscribe` immediately. `README.md:2085-2090` says cluster-member outputs
   exist only as a byproduct of an arriving input, with no comparison against any prior output. A
   freshly-subscribed peer to a cluster member has nothing to receive. *(Partially tracked by
   TODO.md "Default state for modalities (cold boot)" — but README currently asserts the stronger
   guarantee as settled.)*
+
+  Resolved: outputs are computed again from the current values whenever they are needed. What a subscriber learns before the host knows
+  these values is still open, see "unavailable" in §9.4.
 
 - [ ] **`scan.reboot` puts device-authored and user-authored values in one LWW slot.**
   `README.md:1516-1533` — `inputType == outputType == BootState`. The device writes
@@ -229,7 +234,8 @@ depends on. These are the most load-bearing items in this document.
 - [ ] **A peer that writes without receiving does not know the counter.** With a `minimumSendWait` of `None`, or if it writes
   before the first `State` arrives, an Initiator has not seen the current `counter`. Its write may then carry a lower one
   and be discarded as stale, for example when a backup is restored. The problem existed before, since nothing
-  required a writer to subscribe.
+  required a writer to subscribe. *Proposed:* the Responder sends the new `Counter` message in this case. It already does so if the
+  type in this direction is `Nothing`.
 
 - [x] **`IndexedModalityReference` indices are per-caller with no stability rule.**
   `README.md:1242` requires `Modalities` to list only modalities the caller has rights to, so
@@ -248,13 +254,15 @@ depends on. These are the most load-bearing items in this document.
   bundle, so it always renders as its raw id. `LocalizedText` is the wrong type for user-authored
   names.
 
-- [ ] **Cluster accumulator is per-cluster but members are keyed.** `VirtualModalityCluster` has one
+- [x] **Cluster accumulator is per-cluster but members are keyed.** `VirtualModalityCluster` has one
   `accType` accumulator (`README.md:2052`), while each `ClusterMember` is a full `Modality` with
   its own `keyType` and therefore potentially many instances. `transform_m : (acc, input)` has no
   access to the instance key, so all instances share one accumulator with no way to tell them
   apart. `VirtualModalityCluster` also carries no `typeCatalog`, implicitly restricting member
   types to built-ins without saying so.
   *(The last point is resolved: a cluster now has a `types` field with its own definitions.)*
+
+  Resolved: there is no accumulator any more. Whether members may be keyed at all is still open, see "Keyed members" in §9.4.
 
 - [x] **"bounded" is not the same as "no `Stream`".** `README.md:2053` comments `accType` as
   "bounded; must contain no `Stream`". `Array(T)` with `size = All`, or an unconstrained `String`,
@@ -416,9 +424,15 @@ depends on. These are the most load-bearing items in this document.
 
   Resolved: there are no streams any more, and the example reads an `Array`.
 
-- [ ] **The worked example frames fields inconsistently.** The `acc` field is emitted with
+- [x] **The worked example frames fields inconsistently.** The `acc` field is emitted with
   `EmitStartField 0` / `EmitEndField 0` around it, while `Some`'s `value` field is emitted bare.
   One of the two is wrong.
+
+  Resolved: the example is new, and frames every field, including those of a union.
+
+- [ ] **A program can run forever.** `Jmp` may go backwards, and `Restart` allows a value to be read again. The compiler only produces programs that end, but a
+  device can not check this. A faulty administrative application could therefore hang it (SAFE-4). *Proposed:* the host runs a program in small steps
+  between its other work, and stops one that takes far too long, as if its memory were not sufficient. How long is too long is open.
 
 ---
 
@@ -431,10 +445,10 @@ depends on. These are the most load-bearing items in this document.
 - [ ] **`COMPARISON.md:188`** (Device Management table) predates `scan.i18n`, `scan.netconfig` and
   `scan.messages`. Worth a pass now that `scan.netconfig` is mandatory.
 
-- [ ] **`TODO.md:52` is stale.** "Rework vmod transform for streaming model" describes a
+- [x] **`TODO.md:52` is stale.** "Rework vmod transform for streaming model" describes a
   `(state: Array<MemberValue>) -> Array<MemberValue>` signature that `README.md` no longer
   contains — §Virtual Modalities is already the streaming/accumulator model. The same goes for "Transformation placement":
-  transformations run only in vmods (§9.4).
+  transformations run only in vmods (§9.4). Both entries are corrected.
 
 - [ ] **`TODO.md:95` is stale.** "Messages … does not contain key for modality instance" is done:
   `MessageEvent` carries the key as `Array(Byte)` (`README.md:2010-2016`).
@@ -462,8 +476,8 @@ A second pass, over the structure of `TYPES.md` rather than its details. **Line 
 section are to commit `5ca9cd1`**, not to the commit named at the top. Unlike §1–§8, some items here
 end in a design decision rather than a mechanical fix. §9.3 *proposes* a structure for types, of which
 only the parts marked as such are agreed so far. §9.4 records the *agreed* model for transformations,
-feeds and valid values. Of this, only the
-decisions marked as resolved in §9.1 and §9.2 are in the specification yet.
+feeds and valid values. It is in the specification now, except for the
+details listed there as open. The Java implementation and the VM do not follow it yet.
 
 The core holds up: algebraic data types, a positional wire format, compilation in the admin tool,
 and devices that never see the source language. The problems sit above it. `Type` does two jobs, wire
@@ -475,7 +489,7 @@ different things, endless feeds and large finite content, and fitted neither wel
 | Textual type language | Keep, including constraints; `Stream` is removed; shrink parameters |
 | Value encoding | Keep positional; reconsider the shared bit byte |
 | Membership algorithm | No consumer can use it as written |
-| Transformation language | Essential to SCAN, but solves a harder problem than it has |
+| Transformation language | Was solving a harder problem than SCAN has; now one stateless function per vmod |
 | Bytecode / VM | Right idea; simpler if it reads wire primitives directly |
 | *Was missing:* type descriptions for the admin tool | Added: published as text in `scan.modalities` |
 | *Was missing:* type identity and versioning | Added: new types need a new modality id |
@@ -498,8 +512,8 @@ Most serious first.
   listed separately below.
 
 - [ ] **A vmod host does not know the structure of its members' types.** It needs it to run a transformation, but can not
-  parse the published text. `accType` still is a `Type` field, which can not be encoded. Both disappear with bytecode that reads
-  wire primitives directly (§9.3) and with the rewrite of §Virtual Modalities (§9.4).
+  parse the published text. This disappears with bytecode that reads wire primitives directly (§9.3, not agreed yet).
+  *(Partly resolved: `accType`, a `Type` field that could not be encoded, is gone.)*
 
 - [x] **Nothing defines when two modalities can be wired.** `README.md:986` requires
   `A.outputType` to equal `B.inputType`; `TYPES.md:392` says no reasoning relates one type to
@@ -526,12 +540,12 @@ Most serious first.
   Accepted weakness: if a vendor changes the types but forgets to change the id, values are misread unnoticed (SAFE-1). An
   administrative application can only warn about this when it reads the types again.
 
-- [ ] **The accumulator conflicts with the Resolution Principle.** The worked example,
+- [x] **The accumulator conflicts with the Resolution Principle.** The worked example,
   `acc + sum(input.values)` (`TYPES.md:859`), changes meaning if a `State` is lost or coalesced,
   which is the delta case `README.md:2468` rules out. In addition, the accumulator advances during
   the message with no roll-back (`README.md:2073`), so a dropped connection leaves it half-updated
   and the transformation is not the pure function it is described as. **Decided: transformations are
-  stateless, see §9.4.**
+  stateless, see §9.4.** The specification now says so, too.
 
 - [x] **An interrupted value is never accepted again.** A receiver replaced the stored `counter` and `writer` before the value had arrived. If
   the connection was then lost, the same value was ignored as a repetition when it was sent again (HEAL-2). Resolved: the pair is stored only when
@@ -591,10 +605,11 @@ Most serious first.
   **Decided: keep all forms.** Types should be as exact as possible, because the admin tool can then
   reject more wiring mistakes. The cost falls on the admin tool only, since devices never see constraints.
 
-- [ ] **Runtime constraint checks have no owner.** Constraints are "checked at compile time and
+- [x] **Runtime constraint checks have no owner.** Constraints are "checked at compile time and
   erased" (`TYPES.md:210`), but values that arrive at runtime cannot be. Devices never receive
   constraints (`TYPES.md:414`), and the VM has no instruction to reject a value. What happens to an
-  out-of-range `Percent` is undefined. **Decided: see "Who guarantees valid values" in §9.4.**
+  out-of-range `Percent` is undefined. **Decided: see "Who guarantees valid values" in §9.4.** The specification now
+  has this in `README.md` §Valid Values and `TYPES.md` §Compiler Obligation.
 
 - [ ] **Type parameters are misused for message envelopes.** They work for `Option(T)`, but
   `State(keyType, valueType)` binds them from a value read off the wire. Same issue as the
@@ -844,25 +859,26 @@ Accepted costs: SCAN does not encrypt the video itself; its priorities and backp
 it; both ends must support the same video protocol; and the viewer needs its own network path, so
 such video does not work through a SCAN gateway.
 
-#### Changes this requires in `README.md`
+#### Changes this requires in the specification
 
-- [ ] **Rewrite §Virtual Modalities**: replace `accType` and `transform_m` with a single function. Outputs carry the `counter` and
+- [x] **Rewrite §Virtual Modalities**: replace `accType` and `transform_m` with a single function. Outputs carry the `counter` and
   `writer` of the values they were computed from, instead of always being new writes by the host.
-- [ ] **Allow a `counter` without a value** for every modality. `README.md` has such frames for `Nothing` types, but there the receiver also replaces the
+- [x] **Allow a `counter` without a value** for every modality. `README.md` has such frames for `Nothing` types, but there the receiver also replaces the
   stored `counter` and `writer`. They must only raise `seenCounter`; otherwise the device would present its old value as if it were the newest.
-- [ ] **Rewrite the transformation language in `TYPES.md`** accordingly: no accumulator, and reads that name one of several values. The one-pass
+  Done with a new message, `Counter`.
+- [x] **Rewrite the transformation language in `TYPES.md`** accordingly: no accumulator, and reads that name one of several values. The one-pass
   restrictions remain only where the memory would otherwise be unbounded.
 - [x] **Allow `Ready` at any time**, meaning "send me your current value". This is how a host pulls an input. An Initiator could
   repeat its `Subscribe`, but a Responder had no way to ask, because `Ready` was only allowed after a `Busy`. Done with `position = 0`.
-- [ ] **Apply `Busy` per member, not per cluster.** Otherwise a large input on one member blocks
+- [x] **Apply `Busy` per member, not per cluster.** Otherwise a large input on one member blocks
   all others until it is complete. The per-cluster rule existed only to protect the accumulator.
-- [ ] **Define wires within one device.** A vmod that converts for a modality of its own host needs one. `RemoteModalityReference` allows
+- [x] **Define wires within one device.** A vmod that converts for a modality of its own host needs one. `RemoteModalityReference` allows
   the local peer, but nothing says how such a wire works. It should need neither a connection nor a PSK.
 - [x] **Make type changes break the wire.** Done with ids that change together with the types, see §9.1.
-- [ ] **State the sender's and receiver's duties** for valid values in the Modalities Layer.
-- [ ] **Allow one-way observation of a two-way modality.** A member that is only read has nothing to send back to an ordinary switch, but
+- [x] **State the sender's and receiver's duties** for valid values in the Modalities Layer. Done in §Valid Values.
+- [x] **Allow one-way observation of a two-way modality.** A member that is only read has nothing to send back to an ordinary switch, but
   the wiring rule requires a `Boolean` in that direction. A `counter` without a value is enough, also for a restarted
-  switch. `Nothing`, which `README.md` uses for such cases, is not defined in `TYPES.md`.
+  switch. Done: a direction with the type `Nothing` on the sending side always matches. `Nothing` is still not defined in `TYPES.md`, see §2.
 - [x] **Change `Media.content` to `Array(Byte)`.** Each device declares its own maximum.
 - [x] **Correct the video claims** at `README.md:945` and `:2586`, `TYPES.md:93` and
   `COMPARISON.md:92`, which presents native video streaming as a strength.
@@ -874,12 +890,42 @@ such video does not work through a SCAN gateway.
 - [ ] **How do subscribers learn that a value is unavailable?** *Proposed:* the value of a member is missing until there is a first one, and again when no
   device that has it is reachable. The function may handle this, for example by using the other sensor. If it does not, the output has no value,
   but subscribers still see a healthy host and keep the old one (SAFE-3). SCAN has no message for this. A native sensor with a broken probe has
-  the same problem. *Proposed:* add one.
+  the same problem. *Proposed:* add one. Until this is decided, the specification only says that the host sends nothing for an output as long
+  as a value it needs is not known. It does not say what happens if a source disappears later.
 - [x] **Simultaneous changes.** They need no special rule, see "Consequences" above.
 - [ ] **Combined values with a new counter.** The rule above is only a sketch:
   * A restarted host no longer knows the counter it used, so its outputs may be ignored (see also §3). *Proposed:* a device that learns of a higher
     counter with itself as `writer` writes its current value again above it.
-  * A circle that contains such an output may never settle. *Proposed:* the admin tool rejects it, since it knows the wiring.
+  * A circle that contains such an output may never settle. *Proposed:* the admin tool rejects it, since it knows the wiring. Until then this breaks
+    HEAL-4, which rules out writing to a shared state because that state changed.
+- [ ] **How does the host know which values an output was computed from?** Everything about `counter` and `writer` depends on this, but the function computes all outputs
+  together, and nothing in the compiled program says which reads belong to which output. In the °C and °F example the host sees that both values were read, but not that `C`
+  was only computed from `F`. The host must know it before it sends the first byte of an output, because the `counter` comes before the value.
+  * A fixed list for each output is not enough. In the camera example it would contain both cameras, so every image of the camera that is *not* selected would cause the selected one to
+    be sent again (FAST-4).
+  * *Proposed:* `EmitStart` lists the members its output is computed from. The compiler places it after the decision, so each branch has its own list: `selector` and `camera1`, or
+    `selector` and `camera2`. Conditions count as well. `and` and `or` always count both sides, so that `A and master` does not depend on which of the two is evaluated first.
+- [ ] **An output can depend on its own member.** "Toggles and counters have no effect" is only true if the output is computed from nothing else. `lamp = lamp xor button` carries the `counter` of the
+  button, so it is accepted, and toggles the lamp with every new "on" of the button. Whether a lost message matters then depends on the history (HEAL-1). Counting (`sum = sum + x`) and hysteresis
+  work the same way.
+  * *Proposed:* the compiler rejects an output that is computed from its own member together with others.
+  * This does not cover detours, such as `a = b xor button` with `b = a`. A rule against all circles would also forbid the switch and knob that share a lamp. A rule
+    that separates the two is still missing.
+- [ ] **Two different values can have the same `counter` and `writer`.** Every instance counts on its own, but the `writer` is the whole device. If two instances of one device are in the same group, and both
+  are written before they learn of each other, both writes may be, for example, 6 by the same device. The others then keep whichever arrives first, and the group does not agree in the end (HEAL-1). Two
+  buttons of one panel that are wired to the same lamp already have this problem. Local wires, and hosts that write to several members, make it more likely.
+  *Proposed:* a device uses a single `counter` for all its instances, so that it never uses a number twice. A gap in the `counter` of a feed would then no longer mean that
+  items were lost, which *Feeds* and `scan.messages` rely on today.
+- [ ] **Does `Counter` break FAST-6?** It allows extra messages "only once a receiver can not keep up". The host of a vmod sends a `Counter` in normal operation, for example to the
+  master each time one of its lamps is switched individually. It does not control the flow, and nobody waits for it. *Proposed:* limit FAST-6 to messages that control the flow. Otherwise it has to
+  be listed under *Accepted trade-offs*.
+- [ ] **Confirm what the specification adds to this model.** These details were necessary to write it down, but have not been discussed:
+  * `Counter` is a separate message instead of a `State` with an optional value. It contains no `writer`, because only the number is needed. The first proposal
+    for "Combined values with a new counter" would need it, since a device has to recognise its own writes.
+  * A program writes its outputs one after the other, not interleaved. A large value that goes to two outputs is therefore read twice.
+  * The instructions `Restart` (read a value again) and `EmitStart` (begin the output of a member) are new.
+  * `zip` is allowed for arrays of different members, and `filter` may fill an output array by reading its input twice.
+  * The cluster keeps its name, `VirtualModalityCluster`. "Vmod" in this section means the same thing.
 - [ ] **What if the input and output types of a member differ?** An output is then not a value the function can read. The host would have to
   wait until the device reports its new state.
 - [ ] **What if converting back and forth loses precision?** Both values then have the same `counter`, but do not match exactly. After a restart, a
@@ -943,5 +989,6 @@ settle §9.3 first:
 3. ~~Replace `Constraint` with ranges and make array bounds mandatory.~~ Done, except that `Constraint` stays.
    The Java `Array` still has to follow: write the count as `VariableLengthInteger(8)` without subtracting
    the minimum (`computeCountVarintBytes`).
-4. Rewrite the transformation language, §Wiring and §Virtual Modalities to the model in §9.4,
-   starting with its open details, before writing any VM code.
+4. ~~Rewrite the transformation language, §Wiring and §Virtual Modalities to the model in §9.4.~~ Done.
+5. Settle the open details in §9.4 before writing any VM code, starting with how the host knows which values an output was
+   computed from.

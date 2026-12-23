@@ -464,7 +464,7 @@ Membership is a purely value-level decision: given a value *v* and a type *T*, a
 
 ### Constraint Evaluation
 
-These rules describe membership semantics; an implementation's job is to enforce them, not necessarily to interpret a `Constraint` value at runtime. Since `Constraint` is parameter-only (see *Parameter-Only Types*), the admin compiler typically lowers any required check into bytecode emitted by the transformation compiler — devices do not receive `Constraint` values and do not interpret them at runtime.
+These rules describe membership semantics; an implementation's job is to enforce them, not necessarily to interpret a `Constraint` value at runtime. `Constraint` is parameter-only (see *Parameter-Only Types*), so devices do not receive `Constraint` values and do not interpret them at runtime. For transformations, the compiler proves in advance that every output satisfies its constraints (see *Compiler Obligation*).
 
 A `Constraint` is evaluated against a candidate value by structural recursion:
 
@@ -517,19 +517,31 @@ do not parse or understand it; they execute only the compiled bytecode the admin
 *Transformation Language Binary Representation*).
 
 The split is deliberate: the textual surface is functional, expressive, and convenient to write; the compiled
-form is a small per-event dispatch program for a tiny VM that fits on a constrained microcontroller. The compiler
+form is a small sequential program for a tiny VM that fits on a constrained microcontroller. The compiler
 sits in the admin tool — running on a large device with no memory constraints — and absorbs all the complexity of
 bridging the two.
 
 ### Surface Language
 
 The textual language is a pure functional expression language over typed values. There are no statements, no
-mutation, no loops, no user-defined recursion, and no side effects of any kind. A program declares one
-entry-point expression per cluster member: an expression of type `{ acc: accType, outputs: ClusterOutputs }` with
-two free variables in scope, `input` of the member's declared `inputType` and `acc` of the cluster's declared
-`accType` (see *Virtual Modalities* in `README.md` for both). The expression's two fields are the entire effect of
-the transformation: the new accumulator and the per-member output map. Entry points may share helper definitions
-(named expressions, generic functions over types from the SCAN Type System).
+mutation, no loops, no user-defined recursion, and no side effects of any kind.
+
+A program is a single function for a whole cluster of virtual modalities, from the current values of its members to
+their outputs (see *Virtual Modalities* in `README.md`):
+
+* For each member that can be read, there is a variable in scope which contains the current value of this member. Its type is the `inputType` of the member.
+* For each member that can be written, the program defines one expression, whose type is the `outputType` of the member.
+
+Members with the type `Nothing` in one direction are left out there. For example, with the members `a`, `b` and `average`:
+
+```
+average = (a + b) / 2
+```
+
+The expressions may share helper definitions (named expressions, generic functions over types from the SCAN Type System).
+
+The program does not know which value has changed, nor any earlier values. An output always has a value: there is no result that means
+"no change". An output which should stay the same in some case therefore needs a valid value for this case, such as an "off" state.
 
 The language admits:
 
@@ -544,21 +556,25 @@ What it does not admit:
 
 * User-defined recursion. All iteration goes through the standard library.
 * Operations with no streamable lowering (see below).
-* Side effects of any kind — there is no `emit`, no mutable cluster-state binding, no I/O, and no ambient input
-  beyond `acc` and `input`. The transformation's effect on the world is exactly its return value.
+* Side effects or state of any kind — there is no `emit`, no memory between two runs, no I/O, and no input other than the
+  current values of the members. The transformation's effect on the world is exactly its outputs.
 * Reflection, dynamic dispatch on values, or any computation over types at runtime.
 
 The exact concrete syntax is not yet fixed (TODO), but the semantics described here pin down the design space.
 
 ### Incremental Evaluation
 
-Every transformation works, ultimately, by consuming `input` step by step (as the decoder advances through it) and
-constructing `outputs` step by step (which the encoder serializes as it advances). Expressions name stages of the
-dataflow; the compiler fuses them into a single structural traversal that walks the input and the output type
-trees in lockstep. An array may therefore be much larger than the memory of the device. An expression that can be
-evaluated in this way is called *streamable*.
+Every transformation works, ultimately, by reading its input values step by step (as a decoder advances through each of
+them) and writing its outputs step by step (which the encoder serializes as it advances). Expressions name stages of the
+dataflow; the compiler fuses them into a sequence of reads and writes. An array may therefore be much larger than the memory of the device.
 
-The input is always a single, finite value. A feed, such as a log, delivers each of its items as a separate input.
+The values of the members are independent of each other. A program may read them in any order, one after the other or
+interleaved. Within a single value, it can only read forward, but it may start again from the beginning. The outputs are written one
+after the other.
+
+An expression that can be evaluated in this way with a bounded amount of memory is called *streamable*.
+
+Every input is a single, finite value. A feed, such as a log, delivers each of its items as a separate value.
 
 ### Streamability Classification
 
@@ -574,6 +590,10 @@ to realise them by composition are rejected at compile time.
 * **Predicated pointwise** — zero or one output per input: `filter(s, p)`, `takeWhile(s, p)`. Lowering: per input
   element, evaluate the predicate; emit if true. Frame contribution: none.
 
+* **Pairwise** — `zip(s1, s2)`, where the arrays belong to the values of different members. Lowering: read one element of each in turn.
+  Frame contribution: none, because each value has its own position. If the arrays belong to the same value, one of them has to be
+  small enough to be held in memory.
+
 * **Folded** — consume the whole array, produce one value: `fold(s, f, z)`, `sum(s)`, `count(s)`, `max(s)`,
   `min(s)`, `any(s, p)`, `all(s, p)`. Lowering: maintain an accumulator in the enclosing aggregate's frame;
   update on each input element; at the end of the array the accumulator is the result, ready to be emitted or fed
@@ -584,48 +604,43 @@ to realise them by composition are rejected at compile time.
   consumer; ignore steps outside it. Frame contribution: none — the structural depth tracking is the decoder's
   own.
 
-* **Concatenation** — `concat(s1, s2)`. Lowering: dispatch s1's traversal to s1's handlers; on s1 end, switch to
-  s2. Frame contribution: a small phase tag per concat node, in the enclosing frame.
+* **Concatenation** — `concat(s1, s2)`. Lowering: process s1; on s1 end, switch to s2. Frame contribution: a small phase tag per concat node, in the enclosing frame.
 
 * **Bounded windowing** — operations parameterised by a static integer *n*: `take(s, n)`, `drop(s, n)`,
   `chunkBy(s, n)`. Lowering: maintain a counter (`take`, `drop`) or a buffer of *n* elements (`chunkBy`).
   Frame contribution: one counter slot, or *n* element slots, in the enclosing frame.
 
 Operations explicitly excluded because they have no streamable lowering: `reverse`, `sort` over arbitrary input,
-last-element extraction without bound, `zip` over two arrays unless one is small enough to be held in memory,
-arbitrary indexing, second-pass scans. Their absence is the discipline that keeps every program one-pass.
+last-element extraction without bound, and arbitrary indexing.
 
 **Length of output arrays.** The number of items is written before the items, so it must be known before the first item of an
-output array is written. With `map`, `take`, `drop` and `chunkBy` it follows from the length of the input array. With `filter`,
-`takeWhile`, or a `concat` whose second array comes later in the input, it does not. The result of such an
-expression can be folded without restrictions, but it can fill an output array only if the compiler can hold
-the whole result in memory.
+output array is written. With `map`, `take`, `drop`, `chunkBy` and `zip` it follows from the length of the input arrays. With `filter`,
+`takeWhile`, or a `concat` whose second array comes later in the same value, it does not. The result of such an
+expression can be folded without restrictions, but to fill an output array, the program must either hold
+the whole result in memory, or read the input twice: first to count the items, and then to write them.
 
 A composition of streamable operations is streamable. Its memory cost is computed structurally from the input
-type and the expression — see *Structural Alignment* below.
+types and the expression — see *Working Memory* below.
 
-### Structural Alignment
+### Working Memory
 
-Beyond per-operation streamability, a transformation must align *structurally*: the output traversal it must
-produce, ordered by the output type, must be fillable from the input traversal the decoder drives, ordered by
-the input type, with bounded look-ahead only. The look-ahead is exactly the run stack described in *Virtual
-Modalities* in `README.md`.
+The compiler must prove that a program needs only a bounded amount of memory, and must state how much. Restrictions on the order in
+which values can be used exist only where the memory would otherwise be unbounded.
 
-The stack mirrors the input type's structural tree. As the decoder enters an aggregate sub-element (a struct, a
-union variant, an array / set item), the bytecode pushes a frame for that sub-element; on leaving, it
-pops. A frame for sub-type *T* under expression *E* holds the bounded compiler-managed memory needed to keep the
-output schedule fed while the input is inside *T*:
+An output is written in the order of its own type, but the values it needs may come in a different order. Everything that is read earlier than it is written has to be held
+in memory. The compiler accounts for this with one frame for each structural sub-element (a struct, a
+union variant, an array / set item) that is currently being read. A frame for sub-type *T* under expression *E* holds:
 
-* **Captures** — values of input scalars (and bounded sub-aggregates) seen earlier in this frame whose value the
-  output references at a structurally later position.
-* **Fold accumulators** — slots for any fold operation consuming an array under this frame.
+* **Captures** — scalars (and bounded sub-aggregates) seen earlier in this frame whose value the
+  output needs at a later position.
+* **Fold accumulators** — slots for any fold operation consuming an array under this frame. They exist only during a run.
 * **Discriminator** — for a union's variant frame, the constructor tag.
 
 The frame's size, written `frame(T, E)`, is computed structurally:
 
 ```
 frame(Primitive, E)     = bytes needed to capture this scalar at this position (0 if not captured)
-frame(Struct fs, E)     = sum of capture slots for fields whose value is read by structurally-later siblings
+frame(Struct fs, E)     = sum of capture slots for fields whose value is needed later
                         + max(frame(f.T, E_f) for f ∈ fs)         -- one child active at a time
                         + any fold-accumulator slot for this struct, if folded
 frame(Union cs, E)      = 1 byte discriminator
@@ -635,111 +650,83 @@ frame(Array T', E)      = any fold-accumulator slot for the array, if folded
                         + frame(T', E')                            -- one item active at a time
 ```
 
-The total stack budget is `frame(T_in, E)` evaluated at the input type's root for the transformation expression
-*E*. The maximum stack depth is the maximum nesting of the input type. Both are static properties of *T_in* and
-*E* alone — readable off the types and the expression without any data-flow analysis.
+`frame(T_in, E)` is evaluated for each member that is read, with *T_in* as its `inputType`. The sum over all members is an upper bound for the whole program. The
+compiler may stay below it, because values that are read one after the other can share memory. The bound is a
+static property of the types and the expressions alone.
 
-A transformation is **structurally streamable** iff the alignment between input and output is satisfiable under
-bounded captures only:
+A program can be compiled iff its memory is bounded in this way:
 
-* **Bounded reordering allowed.** Output positions may be filled by input scalars (or bounded sub-aggregates)
-  declared earlier in the input than the output position, by adding capture slots to the appropriate frames.
-* **Reordering large arrays forbidden.** An output array must be filled by an input array the bytecode is currently
-  traversing under the active frame, unless it is small enough to be captured. The output schedule cannot "skip
-  past" a large array to reach material that comes after it, because the array would have to be held in memory.
-* **Folds bridge the gap.** A fold over an array produces a bounded value that may be placed anywhere
-  structurally later than the array itself; the fold accumulator lives in the frame and is consumed after the
-  array has been fully walked.
+* **Reordering small parts is allowed.** Scalars (or bounded sub-aggregates) may be used at any later position, by adding capture slots to the
+  appropriate frames.
+* **Large arrays can not be held.** An output array must be filled while the input array is being read, unless it is small enough to be captured. If
+  an output needs parts of the same value in a different order, the program has to read this value again.
+* **Folds bridge the gap.** A fold over an array produces a bounded value that may be used anywhere after the array has been read.
 
-A program that violates structural streamability is rejected at compile time with a precise diagnostic naming the
-output position whose dependency is unsatisfiable, the input position whose data would have had to be buffered or
-revisited, and which of the rules above was violated.
-
-### Accumulator and Outputs
-
-The two free variables `acc` and `input` are ordinary value bindings of the language: read-only, typed by the
-cluster declaration, and used like any other. The transformation's only output is the record it returns:
-
-```
-{
-   acc:     <expression of type accType>,
-   outputs: <expression of type ClusterOutputs>
-}
-```
-
-`ClusterOutputs` is auto-derived from the cluster declaration as a struct with one field per member, each typed
-`Optional(member.outputType)`. A field set to `Some(value)` declares a new output for the corresponding member;
-a field set to `None` indicates no output update for that member in this invocation. Constructing `Some(...)` is
-itself the act of declaring new state — the host does no comparison against any prior output value (see
-*Virtual Modalities* in `README.md`).
-
-Cross-member coupling travels through `acc`; multi-member updates from a single input travel through `outputs`.
+Otherwise it is rejected at compile time with a precise diagnostic naming the
+output position whose dependency is unsatisfiable, the input position whose data would have had to be held,
+and which of the rules above was violated.
 
 ### Compiler Obligation
 
-The compiler in the admin tool, given a cluster declaration and a member's transformation expression:
+The compiler in the admin tool, given the members of a cluster and the program:
 
-* Type-checks the expression against the bindings (`input : member.inputType`, `acc : accType`) and against the
-  return type `{ acc: accType, outputs: ClusterOutputs }`.
+* Type-checks the expressions against the `inputType` of each member that is read, and the `outputType` of each member that is written.
+* Proves that every output satisfies the constraints of its type, provided that the inputs satisfy theirs. This
+  includes that no integer overflow and no division by zero can occur. All `Constraint` forms have to be considered. Where the compiler can not prove
+  this, the author has to say what should happen, for example with `clamp(x, 0, 100)`. The VM therefore needs no instruction to reject a value.
 * Verifies streamability of every operation on aggregate-typed sub-expressions by per-operation
   classification against the table in *Streamability Classification*.
-* Verifies *Structural Alignment* (see above): the joint walk of input and output type trees is satisfiable
-  under bounded captures only.
-* Computes `frame(T_in, E)` recursively, lays out each frame, and emits the total stack budget and per-frame
-  layout in the bytecode preamble.
-* Lowers the expression tree into a single sequential bytecode program that walks the input by issuing `Read*`
-  instructions in declaration order and constructs the output by issuing `Emit*` instructions.
+* Verifies that the memory is bounded (see *Working Memory* above).
+* Lowers the expressions into a single sequential bytecode program that reads the inputs by issuing `Read*`
+  instructions, in declaration order within each value, and constructs the outputs by issuing `Emit*` instructions.
 * Performs liveness analysis on the source program's variables (let-bindings, fold accumulators, captures, union
   discriminators) and lays them out in a flat memory region, sharing slots between variables with disjoint live
-  ranges. The accumulator's variables are placed in the leading slots so the runtime can persist them as a raw
-  byte snapshot (`accBytes`), without needing to re-encode (see *Transformation Language Binary Representation*).
-* Rejects programs that fail any of the above: not type-correct, an excluded operation, structurally unalignable,
-  total stack budget exceeds what the target device advertises, or attempting effects outside the permitted set.
+  ranges.
+* Rejects programs that fail any of the above: not type-correct, a possibly invalid output, an excluded operation, unbounded memory,
+  or attempting effects outside the permitted set.
 
 The device-side VM has no notion of the source language. It executes a flat bytecode program that pulls events
-from the decoder, manipulates a flat memory region and an operand stack, and pushes events to the encoder —
+from the decoders, manipulates a flat memory region and an operand stack, and pushes events to the encoder —
 nothing more.
 
 ## Transformation Language Binary Representation
 
 The transformation program is sent to the devices dynamically and can be updated by the user at any time. All devices must support
 a VM to run these transformation programs in memory. The point of the binary representation is therefore to enable a very
-small VM implementation. Since these program are "just" statelessly transforming values, efficiency is less important than
+small VM implementation. Since these programs are "just" statelessly transforming values, efficiency is less important than
 fitting small microcontrollers.
 
 The binary representation reuses this type system: a compiled transformation is a value of type `CompiledTransformation`,
 encoded under *Values Binary Representation*. The same decoder a device already needs to consume SCAN values consumes its
-bytecode. Opcodes and operands bit-pack across instructions; frame descriptors, jump tables, and scalar widths share the
+bytecode. Opcodes and operands bit-pack across instructions; slot descriptors, jump tables, and scalar widths share the
 discriminator-and-bit-packing rules of every other union. There is no separate bytecode format to specify — the compiled
 program is just a value.
 
 ### Virtual Machine Model
 
-The VM runs a single straight-line bytecode program against a decoder feeding input events and an encoder
-draining output events. It exposes three regions of state, all statically sized (no heap, no allocation at
+The VM runs a single sequential bytecode program against one decoder for each value it reads, and an encoder
+draining output events. It exposes the following state, all statically sized (no heap, no allocation at
 runtime):
 
 * A **memory** region of typed slots, addressed by a single zero-based slot index. The compiler lays it out by
   liveness analysis on the source program: each source variable, fold accumulator, capture, and discriminator
-  becomes a slot, and slots with disjoint live ranges share storage. The leading bytes of memory hold the
-  persisted accumulator (see *Memory Layout* below).
+  becomes a slot, and slots with disjoint live ranges share storage.
 * An **operand stack** of 64-bit slots used for expression evaluation. The operand stack persists across
   suspension points, so its peak depth is computed across the whole program.
-* An **input event source** the decoder feeds. Each `Read*` instruction consumes one decoder event; if the input
-  frame is exhausted but the value has not ended, the VM suspends until more input arrives.
+* One **input event source** for each member that is read, which contains its current value. Each `Read*` instruction names the
+  member it reads from, and consumes one event of its decoder. The positions in the different values are independent of each other. If no more input is available
+  but the value has not ended, the VM suspends until more input arrives. Where the input comes from is up to the host (see *Virtual Modalities* in `README.md`).
 * An **output event sink** the encoder drains. Each `Emit*` instruction produces one output event; if the output
   buffer cannot hold the event, the VM suspends until the encoder makes room.
 
-Execution is sequential. Before the first invocation the runtime allocates `memoryBytes` of memory and zeroes
-it; on every subsequent invocation it restores the leading `accBytes` from persisted storage and zeroes the
-rest. The VM then runs the bytecode from instruction 0. Control-flow instructions (`Jmp`, `JmpIfZero`,
+Execution is sequential. For each run the runtime provides `memoryBytes` of memory, all of it zeroed, and
+then runs the bytecode from instruction 0. Control-flow instructions (`Jmp`, `JmpIfZero`,
 `JmpTable`) advance the cursor; `Read*` and `Emit*` may suspend the VM to wait for input or output capacity.
-The program terminates when the cursor walks off the end of `code`: the runtime flushes the encoder and
-persists the leading `accBytes` of memory for the next invocation.
+The program terminates when the cursor walks off the end of `code`, and the runtime flushes the encoder. Nothing is kept for the next run.
 
-The VM never observes wire bytes — the decoder and encoder handle bit-packing, VLI encoding, big-endian, etc.,
-per *Values Binary Representation*. Total RAM is `memoryBytes + operandStackSlots × 8 + outputBufferBytes`,
-all statically known per program.
+The VM never observes wire bytes — the decoders and the encoder handle bit-packing, VLI encoding, big-endian, etc.,
+per *Values Binary Representation*. The RAM needed for the program is `memoryBytes + operandStackSlots × 8 + outputBufferBytes`,
+all statically known per program. The host needs additional memory for the decoders and for the values it chooses to keep.
 
 ### Top-Level Structure
 
@@ -747,7 +734,6 @@ all statically known per program.
 CompiledTransformation {
     memory:     MemoryRequirements,
     layout:     Array(SlotType),
-    accBytes:   VariableLengthInteger(2),
     jumpTables: Array(JumpTable),
     code:       Array(Instruction)
 }
@@ -757,8 +743,7 @@ The arrays state no maximum here because the device sets it: a program is delive
 device declares (see *Virtual Modalities* in `README.md`), and that limits everything inside it.
 
 A device parses `memory` first and decides whether it can accept the program before allocating buffers; only then does it load
-the rest. `layout` declares the typed layout of memory; `accBytes` is the number of leading bytes of memory that persist
-across invocations (the accumulator region). The remaining sections are independent — none cross-references the others
+the rest. `layout` declares the typed layout of memory. The remaining sections are independent — none cross-references the others
 except by zero-based index.
 
 ### Memory Requirements
@@ -801,10 +786,7 @@ Slots are addressed by their zero-based index in `layout`. The slot's declared t
 and how `StoreSlot` narrows (truncating). Float slots permit only float instructions; integer slots permit only
 integer instructions. Type mismatch is a compile-time error; devices need not check at runtime.
 
-The leading `accBytes` of memory hold the persisted accumulator. The compiler arranges for the accumulator's source
-variables to land in slots that occupy exactly the leading `accBytes`; the boundary always falls between two slots
-(never inside one). The runtime restores those bytes from persisted storage at the start of each invocation and
-snapshots them back at termination. All other slots are zero-initialised on every invocation.
+All slots are zero-initialised for every run.
 
 ### Jump Tables
 
@@ -821,23 +803,25 @@ compile-time error. Tables are referenced by their zero-based index in the progr
 
 ### Program Execution
 
-The bytecode is a single sequential program. Execution begins at instruction 0 with `memory` allocated, the
-leading `accBytes` restored from persisted storage (or zero on the first invocation), and the rest zeroed. The
+The bytecode is a single sequential program. Execution begins at instruction 0 with `memory` allocated and zeroed. The
 cursor advances instruction by instruction; control-flow instructions (`Jmp`, `JmpIfZero`, `JmpTable`) alter it,
 and `Read*` / `Emit*` instructions may suspend the VM to wait for input or output capacity.
 
 The program terminates when the cursor walks off the end of `code`. At termination the runtime flushes the
-encoder's buffer and snapshots the leading `accBytes` of memory back to persisted storage for the next
-invocation.
+encoder's buffer.
 
-There is no handler dispatch table, no event-position lookup, and no `ProgramStart` / `TransportEnd` triggers.
-The bytecode reads input by issuing `Read*` instructions in an order consistent with the input type; the
+There is no handler dispatch table and no event-position lookup.
+The bytecode reads each value by issuing `Read*` instructions in an order consistent with its type; the
 decoder advances structurally between them and surfaces only the data the bytecode requests. Symmetrically,
-the bytecode constructs the output by issuing `Emit*` instructions in declaration order against the output
+the bytecode constructs each output by issuing `Emit*` instructions in declaration order against its
 type; the encoder serializes them per *Values Binary Representation*.
 
-Note that the wire output is the cluster's `outputs` value alone — the accumulator is not part of it. Persistence
-happens at the memory boundary, not the wire boundary.
+Each output is a separate value with its own encoding, and is sent in a `State` of its own. Outputs are written one after the other: `EmitStart` begins the
+output of the given member, and the output ends when its value is structurally complete. If the host does not need an output, it
+discards everything the program writes for it.
+
+TODO: The host has to know the `counter` and `writer` of an output before it can send the first byte, and therefore which values it is computed from. The program
+does not state this yet.
 
 ### Instructions
 
@@ -861,17 +845,26 @@ Instruction = ConstI    { value: SignedInteger(8) }
            |  JmpIfZero  { offset: SignedInteger(2) }
            |  JmpTable   { table:  VariableLengthInteger(1) }
 
-           |  ReadStartField     { index: VariableLengthInteger(2) }
-           |  ReadEndField       { index: VariableLengthInteger(2) }
-           |  ReadConstructor
-           |  ReadStartContainer { kind:  ContainerKind }
-           |  ReadEndContainer   { kind:  ContainerKind }
-           |  ReadStartItem | ReadEndItem
-           |  TryReadItem
-           |  ReadScalar         { kind:  ScalarType }
-           |  ReadChunk          { slot:  VariableLengthInteger(2),
+           |  Restart            { input: VariableLengthInteger(1) }
+           |  ReadStartField     { input: VariableLengthInteger(1),
+                                   index: VariableLengthInteger(2) }
+           |  ReadEndField       { input: VariableLengthInteger(1),
+                                   index: VariableLengthInteger(2) }
+           |  ReadConstructor    { input: VariableLengthInteger(1) }
+           |  ReadStartContainer { input: VariableLengthInteger(1),
+                                   kind:  ContainerKind }
+           |  ReadEndContainer   { input: VariableLengthInteger(1),
+                                   kind:  ContainerKind }
+           |  ReadStartItem      { input: VariableLengthInteger(1) }
+           |  ReadEndItem        { input: VariableLengthInteger(1) }
+           |  TryReadItem        { input: VariableLengthInteger(1) }
+           |  ReadScalar         { input: VariableLengthInteger(1),
+                                   kind:  ScalarType }
+           |  ReadChunk          { input: VariableLengthInteger(1),
+                                   slot:  VariableLengthInteger(2),
                                    count: VariableLengthInteger(2) }
 
+           |  EmitStart          { output: VariableLengthInteger(1) }
            |  EmitStartField     { index: VariableLengthInteger(2) }
            |  EmitEndField       { index: VariableLengthInteger(2) }
            |  EmitConstructor    { index: VariableLengthInteger(2) }
@@ -890,7 +883,7 @@ ScalarType = U8 | U16 | U32 | U64
 ContainerKind = ArrayKind | SetKind
 ```
 
-The instruction set has roughly 55 variants, a 6-bit discriminator that bit-packs with the next sub-byte operand and with
+The instruction set has 61 variants, a 6-bit discriminator that bit-packs with the next sub-byte operand and with
 the discriminator of the following instruction. A `Dup` occupies 6 bits on the wire; a `LoadSlot 3` is roughly two bytes
 after VLI encoding.
 
@@ -914,10 +907,14 @@ Behaviour by group:
   index and branches by `jumpTables[table].targets[index]`. The program terminates by the cursor walking off the end of
   `code`; there is no explicit terminator instruction.
 
-* **Event input.** Each `Read*` instruction consumes the next decoder event of the matching kind. If the input frame is
-  exhausted but the value has not ended, the VM suspends and resumes when more input arrives. The compiler emits `Read*`
-  instructions in a sequence that matches the declaration order of the input type, so the decoder and bytecode walk the
+* **Event input.** The `input` of each instruction is the zero-based position of a member in the `members` of its cluster. A `Read*`
+  instruction consumes the next event of the matching kind from the value of this member. If no more input is
+  available but the value has not ended, the VM suspends and resumes when more input arrives. For each value, the compiler emits `Read*`
+  instructions in a sequence that matches the declaration order of its type, so the decoder and bytecode walk the
   type tree in lockstep.
+
+  `Restart` returns to the beginning of the value, so that the program can read it again. It is not needed before the first read. A program does not have
+  to read a value completely.
 
   Structural reads (`ReadStartField`, `ReadEndField`, `ReadStartContainer`, `ReadEndContainer`,
   `ReadStartItem`, `ReadEndItem`) consume the corresponding boundary event. The indexed forms (`ReadStartField`,
@@ -935,64 +932,68 @@ Behaviour by group:
   consumes a `Chunk` event of `count` bytes into memory slot `slot`; the slot must be a `SlotBytes` of size at least
   `count`.
 
-* **Event output.** Each `Emit*` instruction produces one output event. If the output buffer cannot hold the event, the VM
+* **Event output.** `EmitStart` begins the output of a member, which is given by its zero-based position in the `members` of the cluster. All
+  following `Emit*` instructions belong to this output, until the next `EmitStart`. Each of them produces one output event. If the output buffer cannot hold the event, the VM
   suspends and resumes when the encoder has drained enough room. Structural events (`EmitStartField`, `EmitEndField`,
   `EmitConstructor`, `EmitStartContainer`, `EmitEndContainer`, `EmitStartItem`, `EmitEndItem`) carry
   their own descriptor. `EmitScalar { kind }` pops one operand and emits a `Scalar` event of width `kind`. `EmitChunk` emits
-  raw bytes from a frame slot region.
+  raw bytes from a slot.
 
 ### Worked Example
 
-The transformation `acc + sum(input.values)` over `input: { tag: Byte, values: Array(Double, size = MaxInclusive(100)) }`, `accType: Double`, output
-`{ sum: Option(Double) }` compiles to:
+A cluster has the following members:
+
+| Position | Member | `inputType` | `outputType` |
+|---|---|---|---|
+| 0 | `samples` | `Samples { tag: Byte, values: Array(Double, size = MaxInclusive(100)) }` | `Nothing` |
+| 1 | `offset` | `Double` | `Nothing` |
+| 2 | `total` | `Nothing` | `Option(Double)` |
+
+The transformation `total = Some(sum(samples.values) + offset)` compiles to:
 
 ```
 memory:
-    memoryBytes:       16
+    memoryBytes:       8
     operandStackSlots: 2
     outputBufferBytes: 16
 
-layout:    [ SlotF64, SlotF64 ]    -- slot 0: acc (persisted), slot 1: running total
-accBytes:  8                        -- leading 8 bytes (slot 0) persist across invocations
+layout:    [ SlotF64 ]              -- slot 0: running sum
 
 jumpTables: []
 
-code:
+code:                                  -- the first operand of each read is the member
     -- Skip the tag field.
-    ReadStartField 0
-    ReadScalar U8
+    ReadStartField 0, 0
+    ReadScalar 0, U8
     Drop
-    ReadEndField 0
+    ReadEndField 0, 0
 
-    -- Enter the values array; init total = 0.
-    ReadStartField 1
-    ReadStartContainer ArrayKind
-    ConstF 0.0
-    StoreSlot 1
+    -- Enter the values array. The sum is already 0.
+    ReadStartField 0, 1
+    ReadStartContainer 0, ArrayKind
 
-    -- Accumulate items until the array ends.
+    -- Add up items until the array ends.
 loop:
-    TryReadItem                        -- 1 if next item, 0 if array ended
+    TryReadItem 0                      -- 1 if next item, 0 if array ended
     JmpIfZero done
-    ReadScalar F64
-    AddToSlotF 1                       -- total += value
-    ReadEndItem
+    ReadScalar 0, F64
+    AddToSlotF 0                       -- sum += value
+    ReadEndItem 0
     Jmp loop
 
 done:
-    -- New acc = prior acc + total. Store it back so it persists.
-    LoadSlot 0                         -- prior acc
-    LoadSlot 1                         -- total
-    AddF                               -- new acc on top
-    StoreSlot 0                        -- persist new acc
-
-    -- Emit { sum: Some(<new acc>) }.
+    -- Add the offset, which is the whole value of member 1.
     LoadSlot 0
-    EmitStartField 0                   -- sum
+    ReadScalar 1, F64
+    AddF
+
+    -- Emit Some(<total>) for member 2.
+    EmitStart 2
     EmitConstructor 1                  -- Some
-    EmitScalar F64                     -- emit value
+    EmitStartField 0                   -- value
+    EmitScalar F64
     EmitEndField 0
-    -- Falls off end → program terminates; runtime snapshots leading 8 bytes.
+    -- Falls off end → program terminates.
 ```
 
 The reader-side and writer-side asymmetry of `ReadStartField` / `EmitStartField` (and friends) is intentional: even though

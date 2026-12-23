@@ -67,8 +67,8 @@ or required for every device, such as setting up roles, resetting, unified softw
 debugging and logging, and most notably wiring.
 
 Wiring is an application layer tool that describes how devices interoperate. It describes which
-data from which devices sets which controls at what other devices and it can also describe
-how to transform data to be compatible with the required control.
+data from which devices sets which controls at what other devices. Where the two do not fit
+together, a *virtual modality* on one of the devices transforms the data to be compatible with the required control.
 
 ### Operational Summary
 
@@ -982,9 +982,8 @@ peer sends `Ready`, the device requests the value again from its source, with a 
 peer already has, and send only the rest with `Resume`. The same way it can provide the value to a new subscriber. This is how such a device meets the
 requirement above to reproduce its output on demand. The cost is that the value is transferred more than once.
 
-For `scan.vmods` cluster members the rules for *message atomicity* apply to the whole cluster rather than to a single instance: while a `State` is in
-progress for any member, a `State` for any other member has to wait too. This is the cost
-of the cross-member consistency that a cluster exists to provide. See *Virtual Modalities* in the Application Layer for the cluster model.
+The members of a virtual modality cluster follow the same rules, each on its own. A large value that arrives for one member therefore does not
+hold up the other members. See *Virtual Modalities* in the Application Layer for the cluster model.
 
 **Feeds.** Some modalities produce an endless sequence of separate items, such as log entries. There is no special mechanism for this:
 the state of such a modality is its latest item, and each new item is sent as an ordinary `State`. Whether a receiver replaces the
@@ -1020,9 +1019,12 @@ Two instances may be *wired* together if their types match in both directions:
 * `A.outputType` is assignable to `B.inputType`, and
 * `B.outputType` is assignable to `A.inputType`.
 
+A direction in which the sending side has the type `Nothing` always matches, whatever the other side expects. No values are
+sent in this direction, see *`Nothing` Value Types* below. This makes it possible to only observe a modality that could also be written.
+
 "Assignable" is defined in `TYPES.md` §*Assignability*: both are the same type, including parameters such as the unit
 of a `Measurement`, and the receiver admits every value the sender can produce. Two symmetric modalities must therefore admit the
-same values. Types that are not assignable need a transformation. The administrative application checks this
+same values. Types that are not assignable need a transformation, see *Virtual Modalities* in the Application Layer. The administrative application checks this
 when the devices are wired; the devices themselves never compare types.
 
 A symmetric modality (`inputType == outputType`) is the degenerate case. Asymmetric
@@ -1034,6 +1036,9 @@ A *modality instance group* is the transitive closure of instances connected by
 wiring. The protocol has no group-level machinery -- no membership list, no
 coordinator, no group identifier. Groups emerge from the wiring graph and dissolve
 when it is removed.
+
+Groups that are connected by a virtual modality cluster stay separate if values flow through it in one direction only. If they flow in
+both directions, the groups effectively behave as one, because the transformed values keep their `counter` and `writer`.
 
 #### Last-Writer-Wins Ordering
 
@@ -1049,7 +1054,7 @@ because the sender of the frame is the writer.
 * On receive: the Lamport header `(counter, writer)` is encoded before `value` in a `State` frame, so the receiver decides the LWW
 outcome before any value bytes are committed. If `(received.counter, received.writer)` is lexicographically greater than the stored
 `(counter, writer)` for this instance — counter first, ties broken by lexicographic comparison of the 32-byte `PeerAddress` of the
-writer — update `seenCounter := received.counter` and accept the incoming value:
+writer — update `seenCounter := max(seenCounter, received.counter)` and accept the incoming value:
 apply it to local behaviour and/or relay it to downstream peers chunk by chunk as the bytes stream in. Otherwise the frame is stale;
 consume and discard the value bytes with no effect on local state and no relay to downstream peers. The only exception is a value the
 receiver has requested again, see *Ready* below. The incoming wire value is never
@@ -1058,6 +1063,8 @@ required to be held in memory — Lamport pairs are the only per-instance state 
 connection is lost, the old pair stays, so the same value is accepted when it is sent again. Until the value is complete, the receiver
 keeps the received pair separately, and compares any other incoming `State` with this pair instead of the stored one. A newer one has to wait,
 see *Message atomicity* above.
+* On receiving a `Counter`, which is a counter without a value: `seenCounter := max(seenCounter, received.counter)`. The stored pair and the
+value stay as they are. Otherwise the device would present its old value as if it were the newest.
 
 All peers that have seen the same set of `State` messages converge to identical Lamport pairs `(counter, writer)` per instance, and
 therefore agree on which write is currently in effect. The associated value is carried on the winning `State` frame and is not stored
@@ -1080,20 +1087,19 @@ symmetric ones -- the Lamport stream is uniform, only the value encoding varies.
 
 #### `Nothing` Value Types
 
-A value type of `Nothing` does not exclude an instance from a group. A `State`
-frame with `value` of type `Nothing` encodes as zero value bytes and carries only
-the Lamport metadata. These metadata-only frames are what allow write-only sides
-of a modality -- a pure sensor's input, a firmware receiver's output -- to
-participate in the group's convergence.
+A value type of `Nothing` does not exclude an instance from a group. In a direction of this type no `State` is sent, but the sender
+can still tell the other side about a higher counter with a `Counter` message (see *Shared Messages*). This is what allows
+write-only sides of a modality -- a pure sensor's input, a firmware receiver's output -- to participate in the
+group's convergence.
 
 An instance that never produces a new value on its own should not use `Nothing` for that reason. A display that only
 shows the state of a light still shares this state, exactly like the light itself. It therefore has the same input and
 output type, and can give the value back when the light restarts. `Nothing` is for cases where a value in that direction
 has no meaning, such as writing a temperature to a temperature sensor. Connecting such a sensor to a read/write display
-takes a transformation of the display's output to `Nothing`, which an administrative application can suggest.
+takes a virtual modality that does not use the value coming from the display, which an administrative application can suggest.
 
-Frames without a value matter most for restart recovery. A subscriber that still holds the Lamport pair from a write made before a device crash can
-echo that pair back to the restarted device through a metadata-only `State`, even when the device's input type is `Nothing`. The
+A `Counter` matters most for restart recovery. A subscriber that still holds the Lamport pair from a write made before a device crash
+sends its counter back to the restarted device, even if it has no value to send. The
 restarted device's `seenCounter` catches up, its next write carries a strictly higher counter, and any lingering phantom writes
 are ordered behind the recovered state everywhere.
 
@@ -1101,12 +1107,26 @@ are ordered behind the recovered state everywhere.
 
 On restart, a device reinitialises each of its instances to `(counter = 0, writer = self)` with the configured default as its
 current value, and rejoins its groups normally. Peers that still carry a later Lamport pair for the instance send it back as part
-of the normal state exchange (in either direction, including via `Nothing`-valued frames). The restarted device's `seenCounter`
+of the normal state exchange, in either direction, or only its counter if they have no value to send in that direction. The restarted device's `seenCounter`
 updates from those messages, and subsequent writes carry strictly higher counters than any pre-crash ghost.
 
 No persistent Lamport state is required on the device. If no reachable peer carries a later Lamport pair, the restarted device is
 effectively alone in the group and its configured default is as authoritative as any -- which is the correct behaviour, as no
 external source of truth exists to contradict it.
+
+### Valid Values
+
+A type determines which values are valid, for example only 0 to 100. Three rules together make sure that a device never acts on a value it has misunderstood:
+
+* **Both sides mean the same types**, because the types behind the `id` of a modality never change (see *Modality Listing*).
+* **The sender must only send values its type allows.** For native modalities the firmware has to ensure this. For virtual modalities,
+  the compiler of the administrative application must prove it before it installs a transformation (see *Compiler Obligation* in `TYPES.md`).
+* **The receiver must survive invalid values, but does not have to recognise them.** Whatever arrives, it must never read or write outside
+  its buffers. An unknown constructor, too many array items, a message that ends early, or a number outside of the range make a message
+  malformed. If the receiver notices this, it must close the logical connection, as for any other error in the interpretation of a message.
+
+A sender can not rely on the receiver to notice invalid values. If all possible encodings are in use, such as with 0 to 255 in a single byte,
+there is nothing to notice.
 
 ### Initiator Messages
 
@@ -1129,10 +1149,12 @@ InitiatorMessage(valueType: Type) =
                    writer:          Option(PeerAddress),
                    position:        Option(VariableLengthInteger(8)) }
    | Resume      { subscription:    VariableLengthInteger(8) }                // Followed by the rest of the State
+   | Counter     { subscription:    VariableLengthInteger(8),
+                   counter:         VariableLengthInteger(8) }
 ```
 
 Like `FrameContent` this is a single flat union; the sections below describe one constructor each.
-`State`, `Busy`, `Ready` and `Resume` are also constructors of `ResponderMessage` below. Writing them out in
+`State`, `Busy`, `Ready`, `Resume` and `Counter` are also constructors of `ResponderMessage` below. Writing them out in
 both places is not a duplicate definition of a shared type: membership is structural, so a value
 built with one of these constructors is a member of both unions.
 
@@ -1239,6 +1261,8 @@ ResponderMessage(valueType: Type) =
               writer:          Option(PeerAddress),
               position:        Option(VariableLengthInteger(8)) }
    | Resume { subscription:    VariableLengthInteger(8) }   // Followed by the rest of the State
+   | Counter { subscription:   VariableLengthInteger(8),
+               counter:        VariableLengthInteger(8) }
 ```
 
 #### State
@@ -1269,7 +1293,9 @@ what these fields are for.
 ### Shared Messages
 
 These messages may be sent by either party, and are constructors of both `InitiatorMessage` and `ResponderMessage`
-above. Who sends them depends on the direction of the `State` they refer to, not on who opened the connection: the receiver of the `State`
+above. `Busy`, `Ready` and `Resume` control the transfer of a `State`, and are described first. `Counter` is independent of them.
+
+Who sends the first three depends on the direction of the `State` they refer to, not on who opened the connection: the receiver of the `State`
 sends `Busy` and `Ready`, and its sender sends `Resume`. For example:
 
 | Example | Sends `State` and `Resume` | Sends `Busy` and `Ready` |
@@ -1364,6 +1390,22 @@ knows what it has asked for.
 
 A `Resume` can be split into chunks and interrupted with `Busy` just like a `State`. Positions are always counted from the beginning of
 the original `State`.
+
+#### Counter
+
+Tell the other side that a higher `counter` exists for the modality instance of this subscription, without sending a value.
+
+The receiver only raises its `seenCounter` (see *Last-Writer-Wins Ordering*), so that its next own write is newer. Its current value, and
+the `counter` and `writer` of that value, do not change. It does not reply. If the given `counter` is not higher than its `seenCounter`, the message has no effect.
+
+A peer sends this message in the following cases:
+
+* The type of the values in this direction is `Nothing`, and the other side does not know the `counter` the peer has stored. This is the case if the
+  other side sends an outdated `State`, for example after a restart.
+* The peer hosts a virtual modality whose value has to compete with newer ones (see *Virtual Modalities* in the Application Layer).
+
+It must not be sent if the other side receives the same or a higher `counter` with a `State` anyway. It is not a value, so `minimumSendWait`, `Busy` and `Ready` do
+not apply to it. If several are waiting to be sent, only the highest one counts.
 
 ## Application Layer
 
@@ -2190,8 +2232,8 @@ device's interface. Two pre-wired peers in normal operation typically do not sub
 
 #### Virtual Modalities
 
-Define clusters of local modalities whose outputs are computed from incoming inputs and a small host-held
-accumulator by pure transformations.
+Define clusters of local modalities whose values are computed from each other by a transformation. This is the only
+place where values are transformed.
 
 ```
 Modality(
@@ -2206,19 +2248,14 @@ VirtualModalityClusters = Array(VirtualModalityCluster)
 
 VirtualModalityCluster {
    types:      String,                // Definitions of the types used by this cluster, as text
-   accType:    Type,                  // The type of the accumulator
-   members:    Array(ClusterMember)
-}
-
-ClusterMember {
-   modality:   Modality,
-   transform:  Array(Byte)            // Compiled transformation program
+   members:    Array(Modality),
+   transform:  Array(Byte)            // Compiled transformation program, for all members together
 }
 ```
 
 A cluster defines a set of local modalities (its *members*) on the device. Each member is a fully ordinary modality:
-it appears in the device's `scan.modalities` listing, can be subscribed to, can receive intents, and is wired to
-remote modalities through `scan.wiring` like any other modality. Other peers see no difference between a cluster
+it appears in the device's `scan.modalities` listing, can be subscribed to, can be written, and is wired to any number of
+other modalities through `scan.wiring` like any other modality. Other peers see no difference between a cluster
 member and a native modality. The cluster itself is a host-internal arrangement. It is only visible in `scan.modalities`, where
 its members form their own `Interface`, with the `types` supplied by the cluster.
 
@@ -2227,72 +2264,85 @@ changes the types of a member must therefore give it a new `id`, for example by 
 member no longer exists then, and its subscriptions end. If only the transformation changes, the `id` stays the
 same and all wires keep working.
 
-A cluster has a single **accumulator** of the declared `accType`. The accumulator is private to the cluster,
-held in host memory, and is the only persistent cross-message
-context. It is also the only carrier of cross-member coupling between successive invocations. On cold boot the
-accumulator is initialized to its type's default value.
-
-Each member declares a transformation. Transformations are platform-independent, interpreted programs whose source
-language is described with the SCAN Type System. A transformation is a pure function from the current accumulator
-and the arriving input to a new accumulator and a per-member output map:
+**The transformation.** A cluster has one transformation, which is a pure function from the current values of its members to their outputs:
 
 ```
-transform_m : (acc, input) -> { acc: accType, outputs: ClusterOutputs }
+transform : current values of all members -> outputs
 ```
 
-`ClusterOutputs` is auto-derived from the cluster declaration: a struct with one field per member, each typed
-`Optional(member.outputType)`. A field set to `Some(value)` declares a new output for the corresponding member;
-`None` indicates no output update for that member in this invocation. Constructing `Some(...)` is itself the act
-of declaring a new state for that member — the host performs no comparison against any prior output. The
-transformation has no other effects: there is no `emit`, no I/O, no ambient inputs, and no mutation outside the
-returned record.
+The `inputType` of a member is what the function can read from it, and its `outputType` is what the function produces for it. A
+member that is only read has the `outputType` `Nothing`, and one that is only written has the `inputType` `Nothing`.
 
-A transformation runs once per external state write to its member (a `State` message from a peer in the member's
-LWW group). The host evaluates `transform_m` against the current accumulator and the arriving input, replaces the
-accumulator with the returned `acc`, and streams the events of every `Some(...)` field of `outputs` into outgoing
-`State` frames for the corresponding members.
+The function knows neither which value has changed, nor when. If it did, a lost or reordered message could change the result, which
+contradicts the Resolution Principle. For the same reason it has no memory of its own, and no access to anything else on the device. Toggling, counting or remembering
+is not possible in a transformation. This belongs in the firmware of a device.
 
-Although the contract is described as a per-message function, the host evaluates it incrementally. The compiled
-bytecode is a per-event dispatch program: as each input event arrives from the decoder, the bytecode advances
-along the joint structural traversal of the input and output types, manipulates the run stack as needed, advances
-the accumulator, and produces any output events whose input dependencies are now available. Neither the input
-value nor any output value is ever materialized in full; both are walked as event streams. The compiler in the
-admin tool is responsible for proving that the source expression admits this incremental evaluation — see
-*Transformation Language* in `TYPES.md`.
+The transformation is written in the language described in `TYPES.md` (see *Transformation Language*), and compiled by the
+administrative application to a platform-independent program, which the host interprets.
 
-Alongside the accumulator, the host holds a **run stack** for the duration of one run. The stack is a sequence of
-typed frames that mirrors the input value's structural traversal: each frame corresponds to entry into one of the
-input's structural sub-elements (a struct's content, a union's variant, an array/set's item) and is pushed
-on entering that sub-element and popped on leaving. A frame holds bounded per-sub-element compiler-managed memory:
-sibling captures (input scalars seen earlier whose values an output position references at a structurally later
-moment), in-flight fold accumulators, and union discriminators. Each frame's size and the maximum stack depth are
-statically determined by the input type and the source expression — see *Transformation Language* in `TYPES.md`.
-The compiled program declares the resulting stack budget in its preamble; at cluster install the host validates
-this against the device's per-cluster budget and rejects the install if any member's stack is too large. The stack
-is initialized empty at the start of each run and discarded at the end; it never crosses message boundaries. The
-author never sees frames directly — they are derived from the input type tree and the source expression by the
-compiler.
+**Current values.** The current value of a member is the newest one according to its `counter` and `writer` (see *Last-Writer-Wins
+Ordering*). It does not matter whether it came from another device, or is an output of the cluster itself.
 
-There is no buffering of input events and no roll-back of accumulator changes: the accumulator advances
-incrementally as the input is consumed, and a connection drop mid-message leaves it at whatever the last
-successful step produced. Transformations that need all-or-nothing semantics encode them in the accumulator
-themselves (typically with an explicit "in-progress" field cleared by the end-of-input signal the bytecode
-receives when the input value structurally completes).
+Whenever a current value changes that the function reads, the host must determine the outputs again. If several values change while it is
+still busy, it only needs to do this once more, for the newest values. If the host needs only some of the
+outputs, for example for a new subscriber, it runs the whole function and discards the others.
 
-The host maintains, per member whose output is being produced in the current run, an open outgoing `State` frame
-to wired peers, writing events into it as the bytecode produces them. The frame carries one complete value. The host
-tracks structural depth and closes the frame when depth returns to zero; that closure is the LWW write, stamped
-with the host's monotonically increasing counter for that member's group.
+An output has no value as long as the host does not know all the values it is computed from, for example after a restart. The host sends nothing for this output until then. Other
+outputs are not affected.
 
-Outgoing writes the host produces from a transformation's outputs do not retrigger any cluster member's
-transformation; they flow only outward to wired peers via LWW. Each cluster member participates in its own LWW
-group: counters and writers are independent across groups and LWW state does not propagate through transformations.
-Causality does cross the cluster — a change on one member can cause writes on others — but only through the
-accumulator and the per-invocation outputs map, never as LWW propagation.
+**Order of outputs.** An output carries the `counter` and `writer` of the newest value it was computed from. It is not a new write by
+the host. Like any other `State` it is only accepted if it is newer than what the member already has, and then becomes the new
+current value of the member. The host must not send outputs that would be ignored. An accepted output may in turn change other outputs. This
+ends by itself, because passing a value on never raises its `counter`.
 
-The cluster is the unit of serialization: at most one external `State` is processed across all members of a
-cluster at a time. While one is in progress, any other `State` for a member of the same cluster has to wait (see *Message atomicity* in the Modalities Layer overview). This guarantees that the accumulator evolves under a single
-linear sequence of invocations and that each invocation observes the full effect of every prior one.
+For example, a thermostat in °C and a display in °F are connected by a cluster with the members `C` and `F`, both of which can be read and written:
+
+```
+C = toC(F)        F = toF(C)
+```
+
+If `F` is changed with counter 59 while `C` is at 58, the output `C` carries 59 and is accepted. The output `F` was computed from
+the old `C`, so it carries 58 and is ignored. The function does not have to know which of the two is newer.
+
+The direction in which values flow therefore decides whether the members behave as one group:
+
+| Cluster | Function | Groups |
+|---|---|---|
+| °C and °F | `C = toC(F)`, `F = toF(C)` | One |
+| Switch and knob for a lamp `{on, brightness}` | `lamp = { on: switch, brightness: knob }`, `switch = lamp.on`, `knob = lamp.brightness` | One |
+| All on or off | `A = master`, `B = master` | Separate. `A` and `B` can still be switched individually |
+| Main breaker | `lightA = A and master`, `lightB = B and master` | Separate |
+| Average of two sensors | `average = (a + b) / 2` | Separate |
+| Select one of several camera images | `image = if selector == 1 then camera1 else camera2` | Separate |
+
+If the master of "all on or off" also showed `A or B`, values would flow in both directions, and turning on `A` would turn on `B`.
+
+**Competing counters.** Suppose that in "all on or off" the "off" of the master has the counter 61, and `A` is then switched on with 62. The old "off"
+no longer affects `A`, as intended. But the next press on the master must be newer than 62. The host therefore sends a `Counter` with 62 to the
+peers of the master. It must do this whenever a member is used to compute another member that others may write as well, the other one has the higher `counter`,
+and the first one does not receive this `counter` with an output anyway. It is not necessary in other cases, such as for the sensors of an average.
+
+**Combined values.** If sensor `b` is at counter 5000, and sensor `a` changes with 1001, the average would carry 5000 again, and would be
+ignored. The same can happen if a selector switches from a camera with a high counter to one with a low counter. Therefore, if an output is computed from several
+values, one of them arrives, and the result would not be newer than what the host last sent for this output, the host must send it as its own
+write: with itself as the `writer`, and a new `counter` as for any local write.
+
+**Restarts.** The host does not store any values, counters or outputs permanently. After a restart it receives the current values from the other devices again. The same
+values give the same outputs with the same counters, and outputs computed from old values are ignored, no matter in what order the devices
+answer. Outputs with a new `counter` of the host are an exception. TODO: A restarted host does not know the `counter` it used for these.
+
+**Reading values.** The program reads values piece by piece, and writes outputs in the same way. Neither has to fit into memory. The program may read the values in any
+order, also interleaved, and may read the same one several times.
+
+It is up to the host where the pieces come from. It may keep a copy of a value in memory, process it while it arrives, or request it again from the device
+that has it, with a `Ready` and a `position` of 0. The result must be the same. Small values should be kept, because requesting them costs a
+round trip. A requested value that is older than what the host last accepted from, or sent to, this member is ignored, like any other outdated one.
+
+To read two large values interleaved over the same connection, the host has to pause the one it does not need at the moment with `Busy`. Each change from one to the other
+sends some chunks twice, so this should be avoided where possible.
+
+**Memory.** The compiled program states how much memory it needs (see *Memory Requirements* in `TYPES.md`). The host compares this with its own budget before it
+runs the program, and must not run it if the memory is not sufficient.
 
 #### Wiring
 
@@ -2319,6 +2369,14 @@ Note, that in order for these wirings to work, the necessary PSKs to contact the
 
 Note, that the remote device will be the authoritative device for this wiring.
 
+The `remoteModality` may also be on the device itself. Such a local wire is needed, for example, if a virtual modality
+converts the values of a native modality of the same device. The device passes the values from one modality to the other directly, in both
+directions. This needs neither a connection nor a PSK. Otherwise there is no difference to a wire between two devices. In particular, the same rules for types and
+the same order of values apply.
+
+A wire never transforms values. If the types of two modalities do not match, a virtual modality has to be placed between them, with one wire to each. An administrative
+application may create it automatically, and show it to the user as if the conversion were part of the wire.
+
 If the local modality of a wire does not exist, the device must ignore the wire and log this. If the remote modality does not exist,
 the remote device ignores the subscription and logs it (see *Subscribe*). In both cases the wire has no effect, and all other wires
 keep working. The device does not have to delete such a wire.
@@ -2335,8 +2393,8 @@ Before an administrative application writes a wiring, it must check that:
 
 For the last check, the application takes the free memory of each device from `scan.health` (`hardMax` minus `value`). From this
 it subtracts `connectionMemory`, if the two devices are not connected yet, and `wireMemory` for each new wire on the device that
-holds it. The same check applies before installing a virtual modality cluster, using the memory requirements stated in its compiled
-transformations. If something does not fit, the application must tell the user which device lacks memory instead of
+holds it. A local wire needs no connection. The same check applies before installing a virtual modality cluster, using the memory requirements stated in its compiled
+transformation. If something does not fit, the application must tell the user which device lacks memory instead of
 writing the configuration.
 
 The devices do not need to repeat these calculations. A device only compares the memory requirements stated in a compiled
