@@ -326,16 +326,32 @@ depends on. These are the most load-bearing items in this document.
   `Option(PeerAddress)` with no rule making it mandatory here — unlike `InitiateHandshake`, where
   `README.md:600` states it explicitly.
 
-- [ ] **A single message can not be paused.** A receiver can only stop reading the whole TCP connection (§Network Backpressure), or
-  discard the message with `Busy` and start again from the beginning. This has two consequences:
-  * A device that writes firmware to flash more slowly than it arrives also holds up urgent values from the same sender (FAST-2).
-  * A vmod can not reliably read two large inputs interleaved if they arrive over the same connection, from one device or through one
-    gateway (§9.4). If it needs input B but only chunks of A arrive, it must either store them or stop reading, and then B never arrives.
+- [x] **A single message can not be paused.** A receiver could only stop reading the whole TCP connection (§Network Backpressure), or
+  discard the message with `Busy` and start again from the beginning. This had two consequences:
+  * A device that writes firmware to flash more slowly than it arrives also held up urgent values from the same sender (FAST-2).
+  * A vmod could not reliably read two large inputs interleaved if they arrive over the same connection, from one device or through one
+    gateway (§9.4).
 
-  **Decided:** the receiver can pause a message. The sender transmits only a limited number of chunks, then waits until the
-  receiver asks for more. Messages within the limit never wait, so ordinary values cost nothing extra, and large ones do not need a reply
-  for every chunk. Open are the size of the limit, whether it is fixed or negotiated, and the message that asks for more. It has to
-  identify a message, but `messageId` exists only in the Logical Layer.
+  Resolved: `Busy` interrupts a value, and `Ready` tells the sender where to continue. The receiver discards what is already on its way, so it
+  needs no buffer, and the sender sends it again with `Resume`. The value is identified by its subscription, `counter` and `writer`, so the
+  Modalities Layer does not need the `messageId`.
+
+  An earlier decision, that the sender transmits a limited number of chunks and then waits until the receiver asks for more, was dropped. It
+  requires extra messages for every large value, even if the receiver keeps up (FAST-6).
+
+- [x] **The end of an interrupted message is not visible.** After `Busy` or `Unsubscribe` the sender stopped without a last chunk, but could
+  use the `messageId` again. The receiver could not tell leftover chunks from a new message. Resolved: an interrupted
+  message ends with an empty last chunk.
+
+- [x] **What happens if a newer value arrives while another one is in progress?** The first idea, that the newer one replaces the one in progress, was dropped: a
+  large value might never be completed if newer ones keep arriving. Resolved: an instance processes one value after the other. The sender of a newer
+  value gets `Busy`, and later a `Ready`. This contains the newest `counter` and `writer` the receiver knows, so the sender only sends its value if it is still newer.
+  Accepted costs: a slow or paused value holds up newer ones for the same instance, and an outdated large value is transferred in full, and then discarded.
+
+- [x] **Passing on a large value to several peers.** A device that relays a value without storing it can not simply continue if one of the receiving peers sends
+  `Busy`. Resolved: it interrupts only the slow peer, and requests the value again from its source when this peer is ready. One slow peer therefore does not
+  hold up the others (HEAL-3). This needs no new mechanism, because every peer must be able to provide its newest value at any time anyway.
+  Accepted cost: the value is transferred more than once.
 
 ---
 
@@ -516,6 +532,10 @@ Most serious first.
   the message with no roll-back (`README.md:2073`), so a dropped connection leaves it half-updated
   and the transformation is not the pure function it is described as. **Decided: transformations are
   stateless, see §9.4.**
+
+- [x] **An interrupted value is never accepted again.** A receiver replaced the stored `counter` and `writer` before the value had arrived. If
+  the connection was then lost, the same value was ignored as a repetition when it was sent again (HEAL-2). Resolved: the pair is stored only when
+  the value is complete.
 
 - [x] **Live streams can stall.** Bit state carries across stream items (`TYPES.md:378`), so an
   encoder cannot send an open bit byte, or anything behind it, until that byte fills or the 32-byte
@@ -735,14 +755,15 @@ pull costs a round trip (FAST-3).
 - A program may read values in any order, one after the other or interleaved, and may read the same one again. Each read
   instruction names what it reads. Large values need no special rule, since only the pieces currently in use are in memory.
 - The compiler must prove that the working memory is bounded, and state how much it needs (SMALL-3).
-- Reading several large values *interleaved* over the same TCP connection requires that a single message can be paused, see §4.
+- To read several large values *interleaved* over the same TCP connection, the host pauses the one it does not need at the moment, see §4. This
+  should be rare, because every change from one to the other sends some chunks twice.
 
 | Example | Possible? |
 |---|---|
 | All vmods in the table above | Yes |
 | Pass firmware on only while a switch is on | Yes, if there is a valid output for "off" |
 | Convert firmware | Yes, streamed |
-| Combine two large values item by item | Yes; over one connection only if a message can be paused |
+| Combine two large values item by item | Yes, but slower over one connection, because the values have to be paused in turn |
 | A master that only switches off | No. If "on" did nothing, a lost "off" would change the result |
 | Merge two feeds | No, the function can not know which item is newer. Use one instance per source |
 | Filter a feed | No, there is no output that means "nothing new" |
@@ -831,8 +852,8 @@ such video does not work through a SCAN gateway.
   stored `counter` and `writer`. They must only raise `seenCounter`; otherwise the device would present its old value as if it were the newest.
 - [ ] **Rewrite the transformation language in `TYPES.md`** accordingly: no accumulator, and reads that name one of several values. The one-pass
   restrictions remain only where the memory would otherwise be unbounded.
-- [ ] **Allow `Ready` at any time**, meaning "send me your current value". This is how a host pulls an input. An Initiator could
-  repeat its `Subscribe`, but a Responder has no way to ask today, because `Ready` is only allowed after a `Busy`.
+- [x] **Allow `Ready` at any time**, meaning "send me your current value". This is how a host pulls an input. An Initiator could
+  repeat its `Subscribe`, but a Responder had no way to ask, because `Ready` was only allowed after a `Busy`. Done with `position = 0`.
 - [ ] **Apply `Busy` per member, not per cluster.** Otherwise a large input on one member blocks
   all others until it is complete. The per-cluster rule existed only to protect the accumulator.
 - [ ] **Define wires within one device.** A vmod that converts for a modality of its own host needs one. `RemoteModalityReference` allows
@@ -864,13 +885,13 @@ such video does not work through a SCAN gateway.
 - [ ] **What if converting back and forth loses precision?** Both values then have the same `counter`, but do not match exactly. After a restart, a
   device may restore the slightly different one.
 - [ ] **What if a value changes between two reads in the same run?** One output may then contain parts of both values, for example
-  an item count from the first and the items from the second. The host can notice this from the `counter`. *Proposed:* it starts the run again. Open is how it
-  cancels an output it has already partly sent.
+  an item count from the first and the items from the second. The host can notice this from the `counter`. *Proposed:* it starts the run again. It can cancel
+  an output it has already partly sent with an empty last chunk, see §4.
 - [ ] **How does the admin tool know which values a device keeps in memory?** It needs this to check the memory before it installs a vmod.
 - [ ] **How are conversions marked?** Another admin tool should be able to recognise a vmod that was only created to convert between two modalities.
 - [ ] **When does a vmod subscribe to its sources?** *Proposed:* always. The source may be the one that holds the wire, so the host can not
   always choose, and it must learn about changes and missing sources. A large source, however, then also sends every new value in full,
-  even if the function does not need it, such as the image that is not selected (FAST-4). The host can only reject it with `Busy`.
+  even if the function does not need it, such as the image that is not selected (FAST-4). The host can only read and discard it.
 - [x] **Which type changes require a new id?** Everything that *Assignability* in `TYPES.md` compares:
   names, parameters (and with them units), constraints and structure. A change from V to mV alters the
   meaning but not the encoding, and needs a new id too. Alias names and documentation text do not count.

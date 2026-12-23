@@ -675,6 +675,10 @@ Encryption and key management is the same as for intermediate frames.
 
 The Message Id used in this frame must be considered reusable after this frame is sent.
 
+A last chunk with an empty payload means that the sender has interrupted the message, and that it will never be complete. The receiver
+must discard what it has received of it. This is not an error. A sender must end every message it has started, either
+completely or in this way, before it uses the Message Id again. It must not end a complete message with an empty chunk.
+
 #### Single Chunk Payload
 
 An application message that fits a single chunk. It carries no Message Id, only the
@@ -951,22 +955,36 @@ through the data twice, or by using a format whose size can be calculated.
 Beyond this, the only per-instance state the protocol itself requires is the small Lamport metadata used to order writes (see
 *Last-Writer-Wins Ordering* below).
 
-**Message atomicity.** A receiver processes at most one incoming `State` at a time for a given modality instance. If a peer
-attempts a new `State` for the same instance while one is already in progress, the receiver rejects the attempt with a `Busy`
-message (see *Shared Messages* below). The rejected sender stops transmitting the in-flight message, discards its partial-send
-record, and keeps only its authoritative output copy (already required above). Any further local state changes that occur while
-the sender is waiting are coalesced into that held copy. When the receiver finishes processing and is willing to accept another
-`State` for that modality, it sends a `Ready` message; the sender then transmits whatever value the held copy has at that
-moment.
+**Flow of messages.** As long as network and receiver keep up, `State` messages are simply sent, whatever their size. There are no
+acknowledgements, and a sender never waits for permission. TCP alone controls the flow. Only a receiver that can not process a value at the
+moment sends anything extra: it stops the sender with `Busy`, and later invites it to send again with `Ready` (see *Shared Messages* below).
 
-For `scan.vmods` cluster members the unit of serialization is the whole cluster rather than a single instance: a `State` in
-progress for any cluster member causes `Busy` on every other member of the same cluster. This is the cost of the cross-member
-consistency that a cluster exists to provide. See *Virtual Modalities* in the Application Layer for the cluster model.
+**Message atomicity.** A modality instance processes incoming `State` messages one after the other, no matter which peers they come from. Once it
+has started to process one, it continues until the value is complete or has failed. A newer value does not replace the one in
+progress. Otherwise a large value might never be completed, if newer ones keep arriving. If another `State` for the same instance arrives in the
+meantime:
 
-The cost of this mechanism is paid only under actual contention. In the common case of a single writer per modality instance
-no `Busy` or `Ready` message is ever exchanged — the sender sends, the receiver consumes, and no per-message acknowledgement
-traffic crosses the wire. This is what lets SCAN avoid per-chunk acknowledgements entirely, which would otherwise impose a
-fixed tax on every subscription whether it contended or not.
+* If it is not newer than the value in progress, as defined by *Last-Writer-Wins Ordering* below, it is outdated. The receiver reads and discards it.
+* If it is newer, the receiver sends `Busy` to its sender, and `Ready` as soon as the current value is complete or has failed. The sender still has the
+  value, so nothing is lost.
+* If the current value will be complete in a moment, the receiver may instead just read the new `State` a little later. TCP holds it until then.
+  This should be the normal case for small values, but must not noticeably hold up other values on the same connection.
+
+A local change, such as a button pressed on the device itself, is kept and takes effect after the current value. If there are several, only the newest counts.
+
+A value fails if the connection to its sender is lost, or if the sender interrupts it although the receiver has not paused it. The device must be able to handle a value that
+it has only partly received. If it was already passing the value on to other peers, it interrupts these messages with an empty last chunk (see *Last
+Payload Chunk*).
+
+**Passing on values.** A device that passes a value on to several peers without storing it must not pause its own source because one of these peers sends
+`Busy`. Otherwise one slow peer would hold up all others. It interrupts the message only to this peer, and continues with the others. When the
+peer sends `Ready`, the device requests the value again from its source, with a `Ready` of its own and a `position` of 0. It can then skip the part the
+peer already has, and send only the rest with `Resume`. The same way it can provide the value to a new subscriber. This is how such a device meets the
+requirement above to reproduce its output on demand. The cost is that the value is transferred more than once.
+
+For `scan.vmods` cluster members the rules for *message atomicity* apply to the whole cluster rather than to a single instance: while a `State` is in
+progress for any member, a `State` for any other member has to wait too. This is the cost
+of the cross-member consistency that a cluster exists to provide. See *Virtual Modalities* in the Application Layer for the cluster model.
 
 **Feeds.** Some modalities produce an endless sequence of separate items, such as log entries. There is no special mechanism for this:
 the state of such a modality is its latest item, and each new item is sent as an ordinary `State`. Whether a receiver replaces the
@@ -1031,10 +1049,15 @@ because the sender of the frame is the writer.
 * On receive: the Lamport header `(counter, writer)` is encoded before `value` in a `State` frame, so the receiver decides the LWW
 outcome before any value bytes are committed. If `(received.counter, received.writer)` is lexicographically greater than the stored
 `(counter, writer)` for this instance — counter first, ties broken by lexicographic comparison of the 32-byte `PeerAddress` of the
-writer — update `seenCounter := received.counter`, replace the stored pair with the received one, and accept the incoming value:
+writer — update `seenCounter := received.counter` and accept the incoming value:
 apply it to local behaviour and/or relay it to downstream peers chunk by chunk as the bytes stream in. Otherwise the frame is stale;
-consume and discard the value bytes with no effect on local state and no relay to downstream peers. The incoming wire value is never
-required to be held in memory — the Lamport pair is the only per-instance state LWW itself keeps.
+consume and discard the value bytes with no effect on local state and no relay to downstream peers. The only exception is a value the
+receiver has requested again, see *Ready* below. The incoming wire value is never
+required to be held in memory — Lamport pairs are the only per-instance state LWW itself keeps.
+* The stored pair is replaced with the received one only when the value is complete. If the value is interrupted, for example because the
+connection is lost, the old pair stays, so the same value is accepted when it is sent again. Until the value is complete, the receiver
+keeps the received pair separately, and compares any other incoming `State` with this pair instead of the stored one. A newer one has to wait,
+see *Message atomicity* above.
 
 All peers that have seen the same set of `State` messages converge to identical Lamport pairs `(counter, writer)` per instance, and
 therefore agree on which write is currently in effect. The associated value is carried on the winning `State` frame and is not stored
@@ -1101,11 +1124,15 @@ InitiatorMessage(valueType: Type) =
                    writer:          Option(PeerAddress),
                    value:           valueType }
    | Busy        { subscription:    VariableLengthInteger(8) }
-   | Ready       { subscription:    VariableLengthInteger(8) }
+   | Ready       { subscription:    VariableLengthInteger(8),
+                   counter:         VariableLengthInteger(8),
+                   writer:          Option(PeerAddress),
+                   position:        Option(VariableLengthInteger(8)) }
+   | Resume      { subscription:    VariableLengthInteger(8) }                // Followed by the rest of the State
 ```
 
 Like `FrameContent` this is a single flat union; the sections below describe one constructor each.
-`State`, `Busy` and `Ready` are also constructors of `ResponderMessage` below. Writing them out in
+`State`, `Busy`, `Ready` and `Resume` are also constructors of `ResponderMessage` below. Writing them out in
 both places is not a duplicate definition of a shared type: membership is structural, so a value
 built with one of these constructors is a member of both unions.
 
@@ -1161,8 +1188,7 @@ detection, while a dashboard displaying the same sensor leaves it unset and ride
 The Initiator may repeat this message with the same `subscription`, `modality` and `instanceKey` if the waiting
 period, priority, or liveness timeout changes for some reason.
 
-A Responder has at most one `State` in flight per subscription at a
-time, per the *Message atomicity* rule in the Modalities Layer overview. Values that
+Each side has at most one `State` in flight per subscription at a time. Values that
 change while a `State` is being transmitted are coalesced into the authoritative
 output copy and transmitted after the current message completes. Items of a feed may
 be kept instead, see *Feeds*.
@@ -1171,8 +1197,8 @@ be kept instead, see *Feeds*.
 
 Request the Responder to stop sending state values.
 
-The Responder must immediately stop sending state updates, and interrupt any `State` it is currently sending. The subscription
-ends, so the Initiator can no longer write to it either.
+The Responder must immediately stop sending state updates, and interrupt any `State` it is currently sending with an empty last chunk (see
+*Last Payload Chunk*). The subscription ends, so the Initiator can no longer write to it either.
 
 The Initiator may send this message, if it does not use the state updates anymore (for example the data is not on screen).
 
@@ -1203,12 +1229,16 @@ discussion.
 
 ```
 ResponderMessage(valueType: Type) =
-     State { subscription:    VariableLengthInteger(8),
-             counter:         VariableLengthInteger(8),
-             writer:          Option(PeerAddress),
-             value:           valueType }
-   | Busy  { subscription:    VariableLengthInteger(8) }
-   | Ready { subscription:    VariableLengthInteger(8) }
+     State  { subscription:    VariableLengthInteger(8),
+              counter:         VariableLengthInteger(8),
+              writer:          Option(PeerAddress),
+              value:           valueType }
+   | Busy   { subscription:    VariableLengthInteger(8) }
+   | Ready  { subscription:    VariableLengthInteger(8),
+              counter:         VariableLengthInteger(8),
+              writer:          Option(PeerAddress),
+              position:        Option(VariableLengthInteger(8)) }
+   | Resume { subscription:    VariableLengthInteger(8) }   // Followed by the rest of the State
 ```
 
 #### State
@@ -1238,47 +1268,102 @@ what these fields are for.
 
 ### Shared Messages
 
-These messages may be sent by either party. They implement the *Message atomicity*
-rule of the Modalities Layer: the receiver of `State` traffic pushes back when it
-cannot accept another message for a modality, and later invites the sender to resume.
-Neither message is sent in the absence of contention, so well-behaved single-writer
-subscriptions never exchange these messages at all. Both appear as constructors of
-`InitiatorMessage` and of `ResponderMessage` above.
+These messages may be sent by either party, and are constructors of both `InitiatorMessage` and `ResponderMessage`
+above. Who sends them depends on the direction of the `State` they refer to, not on who opened the connection: the receiver of the `State`
+sends `Busy` and `Ready`, and its sender sends `Resume`. For example:
+
+| Example | Sends `State` and `Resume` | Sends `Busy` and `Ready` |
+|---|---|---|
+| An administrative application writes firmware to a device | Initiator | Responder |
+| An administrative application reads a backup from a device | Responder | Initiator |
+
+With these messages a receiver can hold back a single value without holding up any other value on the same connection. There are two reasons to do so:
+
+* It can not process the current value as fast as it arrives, for example because writing to flash is slow. It pauses this value.
+* It is still processing a `State` from a different peer for the same modality instance (see *Message atomicity* in the Modalities Layer overview).
+
+These messages are not needed as long as the receiver keeps up.
+
+The usual exchange, with a device that writes firmware to its flash more slowly than it arrives:
+
+1. The sender sends a `State`, as always without waiting for anything.
+2. The receiver can not keep up. It remembers how far it got, sends `Busy`, and discards the rest that is already on its way.
+3. The sender interrupts the message.
+4. The receiver has caught up, and sends `Ready` with the position it has reached.
+5. The sender continues from there with `Resume`.
 
 #### Busy
 
-Reject an incoming `State` because the receiver is already processing another `State`
-for the same modality instance (or, for `scan.vmods` cluster members, for any member
-of the same cluster).
+Stop the sender from sending `State` messages for a subscription, because the receiver can not process them at the moment.
+
+The receiver discards everything that still arrives for this subscription until it sends `Ready`. It therefore needs no buffer
+for chunks that are already on their way.
 
 A peer that receives `Busy` for a subscription must:
 
-* immediately stop transmitting further chunks of any in-flight `State` for that
-  subscription (the receiver has already discarded the partial bytes),
-* discard its record of the rejected send — its Message Id becomes reusable,
-* keep its authoritative output copy for the modality (already required by the
-  Modalities Layer rules), and
-* not send another `State` for that subscription until it receives a matching `Ready`.
+* stop sending the current `State` or `Resume` of that subscription, if there is one, and end it with an empty last chunk (see *Last
+  Payload Chunk*), and
+* not send another `State` or `Resume` for that subscription until it receives `Ready`. If the value changes in the meantime,
+  only the newest one is kept, except for a feed, see *Feeds*.
 
-Any local state changes that occur while waiting are coalesced into the held copy;
-only the value the sender holds at the moment `Ready` arrives is transmitted.
+`Busy` may arrive after the `State` has already been sent completely. The same rules apply, since the receiver has not processed all of it.
 
-`Busy` is sent only in reaction to an attempted send. A peer does not pre-emptively
-`Busy` a subscription that is silent.
+`Busy` must only be sent in reaction to a `State` or `Resume`. It must not be sent for an outdated value, which is
+just read and discarded.
+
+A paused value is still in progress. Until it is complete or has failed, all other values for the same modality instance have to wait.
 
 #### Ready
 
-Invite a previously-rejected sender to resume `State` transmission for a subscription.
+Tell the sender what the receiver already has, so that it can send what is missing.
 
-`Ready` is sent exactly once per preceding `Busy` on a given connection, by the peer
-that sent the `Busy`, once processing of the blocking `State` has completed and the
-receiver is again willing to accept a `State` for that modality instance. On receipt,
-the target peer sends its current authoritative value for the modality as a new `State`.
+* `counter` and `writer` identify the value the receiver is currently processing, or, if there is none, the newest value it has accepted. This value may have come from
+  any peer. As in a `State`, an absent `writer` means that the sender of this message is the writer.
+* `position` is the number of bytes of this value the receiver has already processed. It is counted from
+  the beginning of the encoded `State` message, not from the beginning of its `value`, because the two may share a byte. `None` means that the
+  receiver needs nothing more of this value.
+
+The sender reacts with the first of the following that applies:
+
+1. If a `State` or `Resume` for this subscription is already on its way, it ignores the message.
+2. If there is a `position`, and the sender can continue the given value from there, it sends `Resume`. This is also the case if it has a newer value by
+   now, which it then sends afterwards. If the position is 0, it sends a `State` instead.
+3. If its current value is newer than the given one, it sends this in a `State`. It does the same if there is a `position` and its current value is the given one, but it can not
+   continue from there.
+4. If there is no `position`, it sends nothing until its value changes.
+5. Otherwise the receiver still waits for a value the sender can not provide. If `Busy` was sent before, the sender sends a `Resume` and interrupts it immediately with an empty last chunk, so
+   that the receiver knows that the value has failed. Without a preceding `Busy` it sends nothing.
+
+A sender is never required to be able to continue. For example, a computed value may be too expensive to produce again up to the position.
+If the receiver gets a `State` instead of the expected `Resume`, the paused value has failed, and the new one takes its place.
+
+The `counter` and `writer` are necessary even for a paused value, because the sender can not always know which one is meant. It may have sent
+all of it and already started with the next one, before `Busy` arrived.
+
+After a `Busy`, the receiver must send exactly one `Ready`, as soon as it can process values for the subscription again. If the connection to a peer is lost,
+nothing has to be sent to this peer. Chunks of the interrupted message may still arrive after `Ready`. The receiver must continue to discard them until the last chunk of
+that message. Any new message is processed normally.
+
+A receiver may also send `Ready` without a preceding `Busy`, with a `position` of 0, to request the value again, for example
+because it does not keep values in memory. The requested `State` usually has the same `counter` and `writer` as the value the receiver already
+knows. The receiver must process it nevertheless, instead of discarding it as outdated.
+
+`minimumSendWait` also applies to a `State` sent in reaction to `Ready`. It does not apply to `Resume`, which is not a new value.
 
 If the connection drops between `Busy` and `Ready`, no replay is required. On
 reconnection the subscription starts fresh; normal send behaviour resumes and any
-held state is sent as a normal `State`, subject to `Busy`/`Ready` again if contention
-re-emerges.
+held state is sent as a normal `State`.
+
+#### Resume
+
+Continue an interrupted `State` at the `position` given in the preceding `Ready`.
+
+The rest of the message, after the `subscription`, consists of the bytes of the encoded `State` from the requested position to its end. The
+receiver continues to decode them as if there had been no interruption. The position is not repeated, because the receiver
+knows what it has asked for.
+
+A `Resume` can be split into chunks and interrupted with `Busy` just like a `State`. Positions are always counted from the beginning of
+the original `State`.
 
 ## Application Layer
 
@@ -2206,8 +2291,7 @@ Causality does cross the cluster — a change on one member can cause writes on 
 accumulator and the per-invocation outputs map, never as LWW propagation.
 
 The cluster is the unit of serialization: at most one external `State` is processed across all members of a
-cluster at a time. A `State` in progress on any member causes `Busy` on every other member of the same cluster
-(see *Message atomicity* in §Modality Instances). This guarantees that the accumulator evolves under a single
+cluster at a time. While one is in progress, any other `State` for a member of the same cluster has to wait (see *Message atomicity* in the Modalities Layer overview). This guarantees that the accumulator evolves under a single
 linear sequence of invocations and that each invocation observes the full effect of every prior one.
 
 #### Wiring
@@ -2681,21 +2765,10 @@ reconnected, or replaced without disrupting the rest of the group.
 
 ### Network Backpressure
 
-SCAN uses two distinct, complementary backpressure mechanisms.
+In normal operation there are no messages to control the flow. It is assumed that network and devices have enough capacity for the
+values they exchange. Values are sent without acknowledgements, and TCP does the rest.
 
-**Modality-level backpressure** is an explicit application-level mechanism using the
-`Busy` and `Ready` shared messages of the Modalities Layer. It is scoped to a single
-modality instance — or to a whole `scan.vmods` cluster, which is serialized as one
-unit — and enforces message-level atomicity: while a receiver is processing one
-incoming `State`, any further `State` for the same scope is rejected with `Busy`;
-the sender keeps its authoritative copy (already required), coalesces further local
-updates into it, and re-sends on receipt of `Ready`. In the common case of a single
-writer per modality instance this mechanism is entirely silent — no `Busy` or
-`Ready` is ever exchanged, and no per-chunk acknowledgement traffic is paid for by
-subscriptions that do not contend.
-
-**Network-level backpressure** is the ambient TCP-level mechanism. If a consumer
-is not ready to process another message it will not empty the TCP receive buffer,
+If a consumer is not ready to process another message it will not empty the TCP receive buffer,
 therefore eventually the buffer runs full, which will result in not acknowledging
 packets. This will eventually result in the send buffer of the producer to fill up as well.
 
@@ -2711,10 +2784,9 @@ the first place.
 * In case of a feed, such as a log, keep a limited number of unsent items and drop the rest (see *Feeds* in the
 Modalities Layer).
 
-The two mechanisms are orthogonal. Modality-level backpressure handles per-modality
-receiver-processing contention precisely, at zero cost when there is no contention.
-Network-level backpressure handles transport-wide congestion coarsely, across all
-modalities that share a connection, and must always be honoured regardless.
+This affects all values on the same connection. If a receiver falls behind with a single large value only, such as a firmware
+image, it should not hold up the others. It can pause this one value with `Busy` and continue it later with `Ready`, see *Shared
+Messages* in the Modalities Layer. The only extra traffic are these messages, and the chunks that were already on their way and have to be sent again.
 
 ### Quality of Service
 

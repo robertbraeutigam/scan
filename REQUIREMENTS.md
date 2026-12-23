@@ -134,6 +134,9 @@ In homes, buildings, vehicles and boats:
   *Rules out: periodic broadcasts, polling, confirming every message.*
 - **FAST-5** Messages are compact, and what both sides already know is not sent.
   *Rules out: types, names or text identifiers with every value.*
+- **FAST-6** In normal operation, when network and receiver keep up, values are simply sent, and nothing but
+  TCP controls the flow. Extra messages are allowed only once a receiver can not keep up.
+  *Rules out: acknowledgements, asking before sending, waiting for permission to continue.*
 
 ## Accepted trade-offs
 
