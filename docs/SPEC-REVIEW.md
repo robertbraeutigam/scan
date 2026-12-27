@@ -411,7 +411,7 @@ Writer { peer: PeerAddress, instance: VariableLengthInteger(2) }
   First resolved with `Busy`, `Ready` and `Resume`, which paused a value and continued it at a position. This was replaced by a single message, `Request`,
   meaning "send me your current value again". A slow instance reads slowly, and TCP slows the sender, whose send queue is short. An instance that can not take a value
   at all discards it, and requests it later. Senders always finish what they have started.
-  Accepted costs: a critical value can be about 0.1 s late behind a large one from the same peer, a value that stalls for more than 1 s starts over, and two large values can not be read
+  Accepted costs: a critical value can be late (typically about 0.1 s, but up to about 10 s) behind a large one from the same peer, a value that stalls for more than 1 s starts over, and two large values can not be read
   interleaved over one connection. A position in the `Request` would only help if an instance stalls in the middle of a value, and the value does not change meanwhile (COST-1).
 
   An earlier decision, that the sender transmits a limited number of chunks and then waits until the receiver asks for more, was dropped. It

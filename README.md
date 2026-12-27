@@ -2792,7 +2792,8 @@ physical connection. The following rules keep the effect small, even if one inst
 * **A device never stops reading because its own sending is blocked.** Otherwise two devices that send large values to each other could wait for each other
   forever. The only exception is a value that the device is passing on at that moment.
 
-A critical value can still be delayed by about 0.1 seconds, if its sender also sends a large value to a slow instance of the same device. A device that needs shorter
+A critical value can still be delayed if its sender also sends a large value to a slow instance of the same device: by about 0.1 seconds in the example above, but by up to about 10 seconds
+if the instance pauses for almost 1 second before each of the waiting frames. A device that needs shorter
 delays, such as an autopilot, should not receive large values from the peers it gets its critical values from.
 
 ### Quality of Service
