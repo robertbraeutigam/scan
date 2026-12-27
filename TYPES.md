@@ -569,8 +569,8 @@ them) and writing its outputs step by step (which the encoder serializes as it a
 dataflow; the compiler fuses them into a sequence of reads and writes. An array may therefore be much larger than the memory of the device.
 
 The values of the members are independent of each other. A program may read them in any order, one after the other or
-interleaved. Within a single value, it can only read forward, but it may start again from the beginning. The outputs are written one
-after the other.
+interleaved. Large values that arrive over the same connection can not be interleaved, unless all but one fit in memory, see
+*Virtual Modalities* in `README.md`. Within a single value, it can only read forward, but it may start again from the beginning. The outputs are written one after the other.
 
 An expression that can be evaluated in this way with a bounded amount of memory is called *streamable*.
 
