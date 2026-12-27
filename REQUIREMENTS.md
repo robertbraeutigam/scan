@@ -165,6 +165,7 @@ of priority.
 | Keys that stand for a role and can be shared, instead of certificates | OWN-2 | SEC-4: devices that share a key fall together |
 | Every device carries wiring, transformations and all management functions | OWN-1, JOIN-1, DO-6 | SMALL-2 |
 | Any change to a type stops the connection until it is renewed | SAFE-1 | EASY-2: even harmless changes need the admin tool |
+| A slow instance slows down its connection, instead of being paused by messages of its own | SMALL-2, FAST-6 | FAST-2, FAST-3: a critical value can be late, typically about 0.1 s, but up to about 10 s, if the same peer also sends a large value to a slow instance |
 | **Exception:** continuous video runs outside SCAN, which only says where to find it | HEAL-1 | SEC-1, DO-7: SCAN neither encrypts it nor carries it through gateways |
 | **Exception:** changed rights apply only to new connections | Keys can be replaced without interruption, which is not itself a requirement | SEC-3: withdrawn rights last until the caller reconnects |
 

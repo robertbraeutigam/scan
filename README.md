@@ -678,6 +678,7 @@ The Message Id used in this frame must be considered reusable after this frame i
 A last chunk with an empty payload means that the sender has interrupted the message, and that it will never be complete. The receiver
 must discard what it has received of it. This is not an error. A sender must end every message it has started, either
 completely or in this way, before it uses the Message Id again. It must not end a complete message with an empty chunk.
+Interrupting is an exception, for example if the sender can not get the rest of the content. A message must not be interrupted because a newer one is available.
 
 #### Single Chunk Payload
 
@@ -956,8 +957,11 @@ Beyond this, the only per-instance state the protocol itself requires is the sma
 *Last-Writer-Wins Ordering* below).
 
 **Flow of messages.** As long as network and receiver keep up, `State` messages are simply sent, whatever their size. There are no
-acknowledgements, and a sender never waits for permission. TCP alone controls the flow. Only a receiver that can not process a value at the
-moment sends anything extra: it stops the sender with `Busy`, and later invites it to send again with `Ready` (see *Shared Messages* below).
+acknowledgements, and a sender never waits for permission. TCP alone controls the flow. Only a receiver that had to discard a value, because it could not process it
+at that moment, sends anything extra: a `Request` for the current value, once it can process it (see *Slow Receivers* below).
+
+A sender must finish every `State` it has started, with the content it has started with. If the value changes in the meantime, it sends the newest one afterwards. There are only
+two exceptions, in which it interrupts the message with an empty last chunk (see *Last Payload Chunk*): the subscription has ended, or it can not deliver the rest.
 
 **Message atomicity.** A modality instance processes incoming `State` messages one after the other, no matter which peers they come from. Once it
 has started to process one, it continues until the value is complete or has failed. A newer value does not replace the one in
@@ -965,21 +969,38 @@ progress. Otherwise a large value might never be completed, if newer ones keep a
 meantime:
 
 * If it is not newer than the value in progress, as defined by *Last-Writer-Wins Ordering* below, it is outdated. The receiver reads and discards it.
-* If it is newer, the receiver sends `Busy` to its sender, and `Ready` as soon as the current value is complete or has failed. The sender still has the
-  value, so nothing is lost.
-* If the current value will be complete in a moment, the receiver may instead just read the new `State` a little later. TCP holds it until then.
-  This should be the normal case for small values, but must not noticeably hold up other values on the same connection.
+* If it is newer, it has to wait until the current value is complete or has failed. If this takes only a moment, the receiver just reads the new `State` a little later, and
+  TCP holds it until then. This should be the normal case for small values. Otherwise the receiver discards it and requests it again later, see *Slow Receivers* below.
 
 A local change, such as a button pressed on the device itself, is kept and takes effect after the current value. If there are several, only the newest counts.
 
-A value fails if the connection to its sender is lost, or if the sender interrupts it although the receiver has not paused it. The device must be able to handle a value that
-it has only partly received. If it was already passing the value on to other peers, it interrupts these messages with an empty last chunk (see *Last
-Payload Chunk*).
+A value fails if the connection to its sender is lost, or if the sender interrupts it. It also fails if the instance has missed a newer value (see *Slow
+Receivers* below), and nothing has arrived for the current one for 3 seconds. Otherwise a sender that goes silent in the middle of a value would block the instance forever.
+The receiver discards everything that still arrives of a failed value, and must be able to handle the part it has already processed.
 
-**Passing on values.** A device that passes a value on to several peers without storing it must not pause its own source because one of these peers sends
-`Busy`. Otherwise one slow peer would hold up all others. It interrupts the message only to this peer, and continues with the others. When the
-peer sends `Ready`, the device requests the value again from its source, with a `Ready` of its own and a `position` of 0. It can then skip the part the
-peer already has, and send only the rest with `Resume`. The same way it can provide the value to a new subscriber. This is how such a device meets the
+**Slow Receivers.** An instance may process a value more slowly than it arrives, for example because writing to flash is slow. It then simply reads more
+slowly, and TCP slows down the sender. This also delays other values from the same peer, so the following rules apply:
+
+* A receiver must not stop reading a connection completely for longer than `heartbeatInterval` (1 second, or less if a subscription requires a shorter `livenessTimeout`). Otherwise it might
+  also consider the peer offline by mistake.
+* If an instance can not take a newer value within this time, the receiver reads and discards the value, and remembers for this subscription that it has missed one. A
+  single bit is sufficient. A missed value only raises the `seenCounter` (see *Last-Writer-Wins Ordering* below). The stored `counter` and `writer` do not change, so that the value is
+  accepted when it is sent again.
+* As soon as the instance can process values again, the receiver sends a `Request` for every subscription with a missed value (see *Shared Messages* below), and no longer regards
+  the value as missed. It does not wait for the answer.
+* Work that takes longer, such as erasing a flash partition, must be done before the first byte of a value is processed: the receiver discards the value, does the work, and then sends
+  the `Request`. If an instance can not continue in the middle of a value within the time above, the value has failed and counts as missed. It will be sent again from the
+  beginning. The device must log this (see `scan.logs`), because it might happen again every time.
+* If the connection is lost, the receiver forgets which values it has missed on it. The current values are sent again after reconnecting anyway.
+
+A device that processes all its values at once, such as a lamp or a switch, never misses a value. It only has to answer a `Request`.
+
+**Passing on values.** A device that passes a value on to several peers without storing it does so at the pace of the slowest one, by reading more slowly from its own source. If one of the
+peers accepts nothing for longer than `heartbeatInterval`, the device interrupts the message to this peer only, and continues with the others. Otherwise a single failed
+peer could hold up all others. The interrupted peer gets the value again as soon as it accepts data. If the source fails in the middle of a value, the device interrupts all messages it is passing it on with.
+
+If a peer needs a value the device does not have, because the peer is new, has sent a `Request`, or its message was interrupted, the device sends a `Request` to its own source. It passes the answer
+on only to the peers that need it, or to all of them if the answer is newer than the last value. This is how such a device meets the
 requirement above to reproduce its output on demand. The cost is that the value is transferred more than once.
 
 The members of a virtual modality cluster follow the same rules, each on its own. A large value that arrives for one member therefore does not
@@ -1057,7 +1078,7 @@ outcome before any value bytes are committed. If `(received.counter, received.wr
 writer — update `seenCounter := max(seenCounter, received.counter)` and accept the incoming value:
 apply it to local behaviour and/or relay it to downstream peers chunk by chunk as the bytes stream in. Otherwise the frame is stale;
 consume and discard the value bytes with no effect on local state and no relay to downstream peers. The only exception is a value the
-receiver has requested again, see *Ready* below. The incoming wire value is never
+receiver wants to have again, see *Request* below. The incoming wire value is never
 required to be held in memory — Lamport pairs are the only per-instance state LWW itself keeps.
 * The stored pair is replaced with the received one only when the value is complete. If the value is interrupted, for example because the
 connection is lost, the old pair stays, so the same value is accepted when it is sent again. Until the value is complete, the receiver
@@ -1143,18 +1164,13 @@ InitiatorMessage(valueType: Type) =
                    counter:         VariableLengthInteger(8),
                    writer:          Option(PeerAddress),
                    value:           valueType }
-   | Busy        { subscription:    VariableLengthInteger(8) }
-   | Ready       { subscription:    VariableLengthInteger(8),
-                   counter:         VariableLengthInteger(8),
-                   writer:          Option(PeerAddress),
-                   position:        Option(VariableLengthInteger(8)) }
-   | Resume      { subscription:    VariableLengthInteger(8) }                // Followed by the rest of the State
+   | Request     { subscription:    VariableLengthInteger(8) }
    | Counter     { subscription:    VariableLengthInteger(8),
                    counter:         VariableLengthInteger(8) }
 ```
 
 Like `FrameContent` this is a single flat union; the sections below describe one constructor each.
-`State`, `Busy`, `Ready`, `Resume` and `Counter` are also constructors of `ResponderMessage` below. Writing them out in
+`State`, `Request` and `Counter` are also constructors of `ResponderMessage` below. Writing them out in
 both places is not a duplicate definition of a shared type: membership is structural, so a value
 built with one of these constructors is a member of both unions.
 
@@ -1255,12 +1271,7 @@ ResponderMessage(valueType: Type) =
               counter:         VariableLengthInteger(8),
               writer:          Option(PeerAddress),
               value:           valueType }
-   | Busy   { subscription:    VariableLengthInteger(8) }
-   | Ready  { subscription:    VariableLengthInteger(8),
-              counter:         VariableLengthInteger(8),
-              writer:          Option(PeerAddress),
-              position:        Option(VariableLengthInteger(8)) }
-   | Resume { subscription:    VariableLengthInteger(8) }   // Followed by the rest of the State
+   | Request { subscription:   VariableLengthInteger(8) }
    | Counter { subscription:   VariableLengthInteger(8),
                counter:        VariableLengthInteger(8) }
 ```
@@ -1293,103 +1304,29 @@ what these fields are for.
 ### Shared Messages
 
 These messages may be sent by either party, and are constructors of both `InitiatorMessage` and `ResponderMessage`
-above. `Busy`, `Ready` and `Resume` control the transfer of a `State`, and are described first. `Counter` is independent of them.
+above.
 
-Who sends the first three depends on the direction of the `State` they refer to, not on who opened the connection: the receiver of the `State`
-sends `Busy` and `Ready`, and its sender sends `Resume`. For example:
+#### Request
 
-| Example | Sends `State` and `Resume` | Sends `Busy` and `Ready` |
-|---|---|---|
-| An administrative application writes firmware to a device | Initiator | Responder |
-| An administrative application reads a backup from a device | Responder | Initiator |
+Ask the other side to send its current value for this subscription again. Either side may send it, whichever is the receiver of the values. For example, a
+device requests firmware from an administrative application, and an administrative application requests a backup from a device.
 
-With these messages a receiver can hold back a single value without holding up any other value on the same connection. There are two reasons to do so:
+There are two reasons to send it:
 
-* It can not process the current value as fast as it arrives, for example because writing to flash is slow. It pauses this value.
-* It is still processing a `State` from a different peer for the same modality instance (see *Message atomicity* in the Modalities Layer overview).
+* The receiver had to discard a newer value, because it could not process it at that moment (see *Slow Receivers* in the Modalities Layer overview).
+* The receiver needs a value again that it did not keep, for example because it passes values on without storing them, or hosts a virtual modality.
 
-These messages are not needed as long as the receiver keeps up.
+A peer that receives a `Request` must send its current value in a `State`, even if it has already sent the same value before. The following rules apply:
 
-The usual exchange, with a device that writes firmware to its flash more slowly than it arrives:
+* If it is currently sending a `State` for this subscription, it finishes this first, and sends the current value afterwards. The running message does not count
+  as the answer, because the receiver may already have discarded a part of it.
+* Several requests that arrive before it has started to answer count as one.
+* `minimumSendWait` applies as for any other `State`. If it is `None`, the Responder does not answer.
+* If it has no value, or the type of the values in this direction is `Nothing`, it sends nothing.
+* If it does not store the value, it requests it from its own source first.
 
-1. The sender sends a `State`, as always without waiting for anything.
-2. The receiver can not keep up. It remembers how far it got, sends `Busy`, and discards the rest that is already on its way.
-3. The sender interrupts the message.
-4. The receiver has caught up, and sends `Ready` with the position it has reached.
-5. The sender continues from there with `Resume`.
-
-#### Busy
-
-Stop the sender from sending `State` messages for a subscription, because the receiver can not process them at the moment.
-
-The receiver discards everything that still arrives for this subscription until it sends `Ready`. It therefore needs no buffer
-for chunks that are already on their way.
-
-A peer that receives `Busy` for a subscription must:
-
-* stop sending the current `State` or `Resume` of that subscription, if there is one, and end it with an empty last chunk (see *Last
-  Payload Chunk*), and
-* not send another `State` or `Resume` for that subscription until it receives `Ready`. If the value changes in the meantime,
-  only the newest one is kept, except for a feed, see *Feeds*.
-
-`Busy` may arrive after the `State` has already been sent completely. The same rules apply, since the receiver has not processed all of it.
-
-`Busy` must only be sent in reaction to a `State` or `Resume`. It must not be sent for an outdated value, which is
-just read and discarded.
-
-A paused value is still in progress. Until it is complete or has failed, all other values for the same modality instance have to wait.
-
-#### Ready
-
-Tell the sender what the receiver already has, so that it can send what is missing.
-
-* `counter` and `writer` identify the value the receiver is currently processing, or, if there is none, the newest value it has accepted. This value may have come from
-  any peer. As in a `State`, an absent `writer` means that the sender of this message is the writer.
-* `position` is the number of bytes of this value the receiver has already processed. It is counted from
-  the beginning of the encoded `State` message, not from the beginning of its `value`, because the two may share a byte. `None` means that the
-  receiver needs nothing more of this value.
-
-The sender reacts with the first of the following that applies:
-
-1. If a `State` or `Resume` for this subscription is already on its way, it ignores the message.
-2. If there is a `position`, and the sender can continue the given value from there, it sends `Resume`. This is also the case if it has a newer value by
-   now, which it then sends afterwards. If the position is 0, it sends a `State` instead.
-3. If its current value is newer than the given one, it sends this in a `State`. It does the same if there is a `position` and its current value is the given one, but it can not
-   continue from there.
-4. If there is no `position`, it sends nothing until its value changes.
-5. Otherwise the receiver still waits for a value the sender can not provide. If `Busy` was sent before, the sender sends a `Resume` and interrupts it immediately with an empty last chunk, so
-   that the receiver knows that the value has failed. Without a preceding `Busy` it sends nothing.
-
-A sender is never required to be able to continue. For example, a computed value may be too expensive to produce again up to the position.
-If the receiver gets a `State` instead of the expected `Resume`, the paused value has failed, and the new one takes its place.
-
-The `counter` and `writer` are necessary even for a paused value, because the sender can not always know which one is meant. It may have sent
-all of it and already started with the next one, before `Busy` arrived.
-
-After a `Busy`, the receiver must send exactly one `Ready`, as soon as it can process values for the subscription again. If the connection to a peer is lost,
-nothing has to be sent to this peer. Chunks of the interrupted message may still arrive after `Ready`. The receiver must continue to discard them until the last chunk of
-that message. Any new message is processed normally.
-
-A receiver may also send `Ready` without a preceding `Busy`, with a `position` of 0, to request the value again, for example
-because it does not keep values in memory. The requested `State` usually has the same `counter` and `writer` as the value the receiver already
-knows. The receiver must process it nevertheless, instead of discarding it as outdated.
-
-`minimumSendWait` also applies to a `State` sent in reaction to `Ready`. It does not apply to `Resume`, which is not a new value.
-
-If the connection drops between `Busy` and `Ready`, no replay is required. On
-reconnection the subscription starts fresh; normal send behaviour resumes and any
-held state is sent as a normal `State`.
-
-#### Resume
-
-Continue an interrupted `State` at the `position` given in the preceding `Ready`.
-
-The rest of the message, after the `subscription`, consists of the bytes of the encoded `State` from the requested position to its end. The
-receiver continues to decode them as if there had been no interruption. The position is not repeated, because the receiver
-knows what it has asked for.
-
-A `Resume` can be split into chunks and interrupted with `Busy` just like a `State`. Positions are always counted from the beginning of
-the original `State`.
+The answer is an ordinary `State`, and the receiver compares its `counter` and `writer` as usual. It may be outdated by the time it arrives, or arrive twice, and is
+discarded then. Only if the receiver wants to have the same value again, it must also accept an answer with the `counter` and `writer` it already knows.
 
 #### Counter
 
@@ -1404,7 +1341,7 @@ A peer sends this message in the following cases:
   other side sends an outdated `State`, for example after a restart.
 * The peer hosts a virtual modality whose value has to compete with newer ones (see *Virtual Modalities* in the Application Layer).
 
-It must not be sent if the other side receives the same or a higher `counter` with a `State` anyway. It is not a value, so `minimumSendWait`, `Busy` and `Ready` do
+It must not be sent if the other side receives the same or a higher `counter` with a `State` anyway. It is not a value, so `minimumSendWait` and `Request` do
 not apply to it. If several are waiting to be sent, only the highest one counts.
 
 ## Application Layer
@@ -2335,11 +2272,14 @@ answer. Outputs with a new `counter` of the host are an exception. TODO: A resta
 order, also interleaved, and may read the same one several times.
 
 It is up to the host where the pieces come from. It may keep a copy of a value in memory, process it while it arrives, or request it again from the device
-that has it, with a `Ready` and a `position` of 0. The result must be the same. Small values should be kept, because requesting them costs a
+that has it, with a `Request`. The result must be the same. Small values should be kept, because requesting them costs a
 round trip. A requested value that is older than what the host last accepted from, or sent to, this member is ignored, like any other outdated one.
 
-To read two large values interleaved over the same connection, the host has to pause the one it does not need at the moment with `Busy`. Each change from one to the other
-sends some chunks twice, so this should be avoided where possible.
+If a newer value arrives instead of the requested one, the host starts the program over with it.
+
+Large values should be read one after the other. The host can only read two of them interleaved if they arrive over different connections, or if one of them fits
+into its memory. Otherwise the chunks of one value could hold up the other one the program is waiting for. If a program needs this
+nevertheless, the host must not run it. It sends nothing for the outputs of the cluster, and must log the reason (see `scan.logs`).
 
 **Memory.** The compiled program states how much memory it needs (see *Memory Requirements* in `TYPES.md`). The host compares this with its own budget before it
 runs the program, and must not run it if the memory is not sufficient.
@@ -2842,9 +2782,19 @@ the first place.
 * In case of a feed, such as a log, keep a limited number of unsent items and drop the rest (see *Feeds* in the
 Modalities Layer).
 
-This affects all values on the same connection. If a receiver falls behind with a single large value only, such as a firmware
-image, it should not hold up the others. It can pause this one value with `Busy` and continue it later with `Ready`, see *Shared
-Messages* in the Modalities Layer. The only extra traffic are these messages, and the chunks that were already on their way and have to be sent again.
+This affects all values that arrive from the same peer. Other peers have their own connections, and are not affected, unless a gateway carries several logical connections over one
+physical connection. The following rules keep the effect small, even if one instance of the receiver is slow:
+
+* **The sender keeps its send queue short.** Only a few frames should wait in the TCP send buffer, about 10 KB. If chunks of a large value and other values are waiting to be
+  sent, the other values go first, in the order of their priority. For example, if a receiver writes 100 KB/s to its flash, a small value has to wait about 0.1 seconds behind 10 KB, but 10 seconds behind 1 MB.
+* **The receiver never stops reading for long.** If an instance can not take a value, the receiver discards it, and sends a `Request` for it later, see *Slow
+  Receivers* in the Modalities Layer. The only extra traffic is this message, and the value that is sent again.
+* **A device never stops reading because its own sending is blocked.** Otherwise two devices that send large values to each other could wait for each other
+  forever. The only exception is a value that the device is passing on at that moment.
+
+A critical value can still be delayed if its sender also sends a large value to a slow instance of the same device: by about 0.1 seconds in the example above, but by up to about 10 seconds
+if the instance pauses for almost 1 second before each of the waiting frames. A device that needs shorter
+delays, such as an autopilot, should not receive large values from the peers it gets its critical values from.
 
 ### Quality of Service
 

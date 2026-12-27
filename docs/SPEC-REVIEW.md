@@ -37,7 +37,7 @@ depends on. These are the most load-bearing items in this document.
     `SingleChunkPayload { encryptedPayload: EncryptedPayload }`. A single-constructor type writes
     a 0-bit discriminator and inlines its fields, so this is byte-identical and keeps
     `EncryptedPayload` shared with the two chunk constructors.
-  - **`State`, `Busy` and `Ready` are written out in both `InitiatorMessage` and
+  - **`State`, `Request` and `Counter` are written out in both `InitiatorMessage` and
     `ResponderMessage`.** That is textual repetition, not two types: membership is structural
     (`TYPES.md:404`, matched by constructor name and field signature), so one value is a member
     of both unions. (`README.md` already carried the `State` block twice before this change.)
@@ -55,7 +55,7 @@ depends on. These are the most load-bearing items in this document.
   `modalities[index].keyType`, and only then decode the key/value. `TYPES.md:139` states the opposite: a parameter bound at definition time
   is a compile-time constant not encoded on the wire. There is no late-binding/dependent
   mechanism. Flattening the message unions did not touch this: the parameters that used to sit on
-  `Subscribe`/`State`/`Busy`/`Ready` individually are now hoisted onto the two message unions,
+  `Subscribe`/`State` individually are now hoisted onto the two message unions,
   which makes the problem more visible rather than less — a top-level frame type cannot be
   parameterized by a value read from the wire. Note `scan.messages` already works around this by
   erasing keys to `Array(Byte)` (`README.md:2010-2016`), which also means instance keys are
@@ -213,11 +213,11 @@ depends on. These are the most load-bearing items in this document.
   is unobservable; and any peer that re-sends the retained `True` after reconnect resets it again.
   No transition back to `False` is defined.
 
-- [ ] **Does a subscription survive a TCP reconnect?** Three passages disagree.
+- [ ] **Does a subscription survive a TCP reconnect?** Several passages disagree.
   `README.md:482` / `857-860` imply state persists ("continue sending messages without additional
   handshakes"). §Resolution Principle says devices resend "upon the connection is established
-  **and the data is requested again**", implying a re-`Subscribe`. The `Ready` section says "On
-  reconnection the subscription starts fresh." State it once.
+  **and the data is requested again**", implying a re-`Subscribe`. *Slow Receivers* only says that
+  the current values are sent again after reconnecting. State it once.
 
 - [ ] **Reconnect-without-handshake is largely unusable as specified.** Noise AESGCM nonces are
   per-message counters. An unclean TCP close loses in-flight ciphertext and desynchronises the
@@ -408,26 +408,28 @@ Writer { peer: PeerAddress, instance: VariableLengthInteger(2) }
   * A vmod could not reliably read two large inputs interleaved if they arrive over the same connection, from one device or through one
     gateway (§9.4).
 
-  Resolved: `Busy` interrupts a value, and `Ready` tells the sender where to continue. The receiver discards what is already on its way, so it
-  needs no buffer, and the sender sends it again with `Resume`. The value is identified by its subscription, `counter` and `writer`, so the
-  Modalities Layer does not need the `messageId`.
+  First resolved with `Busy`, `Ready` and `Resume`, which paused a value and continued it at a position. This was replaced by a single message, `Request`,
+  meaning "send me your current value again". A slow instance reads slowly, and TCP slows the sender, whose send queue is short. An instance that can not take a value
+  at all discards it, and requests it later. Senders always finish what they have started.
+  Accepted costs: a critical value can be late (typically about 0.1 s, but up to about 10 s) behind a large one from the same peer, a value that stalls for more than 1 s starts over, and two large values can not be read
+  interleaved over one connection. A position in the `Request` would only help if an instance stalls in the middle of a value, and the value does not change meanwhile (COST-1).
 
   An earlier decision, that the sender transmits a limited number of chunks and then waits until the receiver asks for more, was dropped. It
   requires extra messages for every large value, even if the receiver keeps up (FAST-6).
 
-- [x] **The end of an interrupted message is not visible.** After `Busy` or `Unsubscribe` the sender stopped without a last chunk, but could
+- [x] **The end of an interrupted message is not visible.** After an `Unsubscribe` the sender stopped without a last chunk, but could
   use the `messageId` again. The receiver could not tell leftover chunks from a new message. Resolved: an interrupted
   message ends with an empty last chunk.
 
 - [x] **What happens if a newer value arrives while another one is in progress?** The first idea, that the newer one replaces the one in progress, was dropped: a
-  large value might never be completed if newer ones keep arriving. Resolved: an instance processes one value after the other. The sender of a newer
-  value gets `Busy`, and later a `Ready`. This contains the newest `counter` and `writer` the receiver knows, so the sender only sends its value if it is still newer.
-  Accepted costs: a slow or paused value holds up newer ones for the same instance, and an outdated large value is transferred in full, and then discarded.
+  large value might never be completed if newer ones keep arriving. Resolved: an instance processes one value after the other. A newer value
+  waits in TCP for a moment, or is discarded and requested again with `Request`.
+  Accepted costs: a slow value holds up newer ones for the same instance, and an outdated large value is transferred in full, and then discarded.
 
-- [x] **Passing on a large value to several peers.** A device that relays a value without storing it can not simply continue if one of the receiving peers sends
-  `Busy`. Resolved: it interrupts only the slow peer, and requests the value again from its source when this peer is ready. One slow peer therefore does not
-  hold up the others (HEAL-3). This needs no new mechanism, because every peer must be able to provide its newest value at any time anyway.
-  Accepted cost: the value is transferred more than once.
+- [x] **Passing on a large value to several peers.** A device that relays a value without storing it can not simply continue if one of the receiving peers is
+  slow. Resolved: it passes the value on at the pace of the slowest peer. A peer that accepts nothing for 1 s is interrupted, and gets the value later, after a `Request`
+  to the source. A failed peer therefore does not hold up the others for long (HEAL-3).
+  Accepted costs: a slow peer delays this value for the others, and the value may be transferred more than once.
 
 ---
 
@@ -838,15 +840,15 @@ pull costs a round trip (FAST-3).
 - A program may read values in any order, one after the other or interleaved, and may read the same one again. Each read
   instruction names what it reads. Large values need no special rule, since only the pieces currently in use are in memory.
 - The compiler must prove that the working memory is bounded, and state how much it needs (SMALL-3).
-- To read several large values *interleaved* over the same TCP connection, the host pauses the one it does not need at the moment, see §4. This
-  should be rare, because every change from one to the other sends some chunks twice.
+- Several large values can only be read *interleaved* if they arrive over different connections, or if all but one fit in memory, see §4. Otherwise the host does not
+  run the program, and logs the reason.
 
 | Example | Possible? |
 |---|---|
 | All vmods in the table above | Yes |
 | Pass firmware on only while a switch is on | Yes, if there is a valid output for "off" |
 | Convert firmware | Yes, streamed |
-| Combine two large values item by item | Yes, but slower over one connection, because the values have to be paused in turn |
+| Combine two large values item by item | Only if they arrive over different connections, or one fits in memory |
 | A master that only switches off | No. If "on" did nothing, a lost "off" would change the result |
 | Merge two feeds | No, the function can not know which item is newer. Use one instance per source |
 | Filter a feed | No, there is no output that means "nothing new" |
@@ -936,9 +938,9 @@ such video does not work through a SCAN gateway.
   Done with a new message, `Counter`.
 - [x] **Rewrite the transformation language in `TYPES.md`** accordingly: no accumulator, and reads that name one of several values. The one-pass
   restrictions remain only where the memory would otherwise be unbounded.
-- [x] **Allow `Ready` at any time**, meaning "send me your current value". This is how a host pulls an input. An Initiator could
-  repeat its `Subscribe`, but a Responder had no way to ask, because `Ready` was only allowed after a `Busy`. Done with `position = 0`.
-- [x] **Apply `Busy` per member, not per cluster.** Otherwise a large input on one member blocks
+- [x] **Allow a request at any time**, meaning "send me your current value". This is how a host pulls an input. An Initiator could
+  repeat its `Subscribe`, but a Responder had no way to ask, because `Ready` was only allowed after a `Busy`. Done with `Request`.
+- [x] **Process values per member, not per cluster.** Otherwise a large input on one member blocks
   all others until it is complete. The per-cluster rule existed only to protect the accumulator.
 - [x] **Define wires within one device.** A vmod that converts for a modality of its own host needs one. `RemoteModalityReference` allows
   the local peer, but nothing says how such a wire works. It should need neither a connection nor a PSK.
@@ -1013,7 +1015,7 @@ such video does not work through a SCAN gateway.
 - [ ] **What limits the strings in `BringUpBlob`?** `ssid`, `passphrase` and `ciphertext` need a maximum, but
   the admin tool sends them before it can read any published type. They could follow from the WiFi standard.
 - [x] **What if both devices hold a wire for the same pair?** No longer a problem for conversions, since wires do not convert.
-- [x] **How do feeds relate to `counter`, `writer` and `Busy`?** Exactly like any other state, because each item is a separate `State`.
+- [x] **How do feeds relate to `counter`, `writer` and `Request`?** Exactly like any other state, because each item is a separate `State`.
   With several writers on one instance, items with a lower counter are lost. A collector therefore needs one instance per source.
 - [ ] **Keyed members.** The accumulator item in §3 carries over: a member can have many instances, and the function can not tell them
   apart. *Proposed:* members are not keyed. A wire can still select one instance of a keyed modality on another device.
